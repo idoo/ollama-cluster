@@ -52,6 +52,11 @@ type hostFacts struct {
 	// TBActive reports that a Thunderbolt/USB4 network port has a link now:
 	// a cable to another computer is plugged.
 	TBActive bool
+
+	// BonjourName is the name the machine answers to on its links, e.g.
+	// "air.local" (macOS LocalHostName), empty when unknown. It becomes
+	// cluster.Worker.Host.
+	BonjourName string
 }
 
 // workerFactsScript prints the facts of the machine it runs on as key=value
@@ -69,6 +74,7 @@ echo "hostname=$(hostname)"
 if [ "$(uname -s)" = Darwin ]; then
   echo "os=darwin"
   echo "osversion=$(sw_vers -productVersion 2>/dev/null)"
+  echo "bonjour=$(scutil --get LocalHostName 2>/dev/null)"
   # Apple silicon: the GPU is part of the chip, Metal computes on it.
   chip=$(sysctl -n machdep.cpu.brand_string 2>/dev/null)
   case "$chip" in Apple*) echo "gpu=$chip"; echo "backend=Metal" ;; esac
@@ -90,6 +96,8 @@ if [ "$(uname -s)" = Darwin ]; then
 else
   echo "os=linux"
   echo "osversion=$(uname -r)"
+  # The machine answers to <hostname>.local only while avahi runs.
+  systemctl is-active --quiet avahi-daemon 2>/dev/null && echo "bonjour=$(hostname | cut -d. -f1)"
   gpu=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)
   if [ -n "$gpu" ]; then
     echo "gpu=$gpu"
@@ -205,6 +213,10 @@ func parseWorkerFacts(out string) *hostFacts {
 			f.TBActive = v == "yes"
 		case "cableaddr":
 			f.CableAddr = v
+		case "bonjour":
+			if v = strings.TrimSuffix(v, ".local"); v != "" {
+				f.BonjourName = v + ".local"
+			}
 		}
 	}
 	f.Interfaces = parseRemoteInterfaces(ifaces)

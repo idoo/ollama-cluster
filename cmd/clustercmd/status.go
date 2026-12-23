@@ -7,9 +7,11 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -314,6 +316,28 @@ func doctorWorker(ctx context.Context, r *report, m *mainOllama, c cluster.Worke
 			r.explain(row.Why, row.Fix)
 		}
 	}
+	found, live := false, false
+	for _, rt := range checkRoutes(conf, c) {
+		if isCable(rt.Kind) && rt.SelfAssigned() {
+			s := routeState(c, rt)
+			found, live = true, live || s.Used || s.Up
+		}
+	}
+	if live {
+		if note := usbCableNote(ctx); note != "" {
+			r.info("Cable", note)
+		}
+	}
+	if conf.AutoCable && !found {
+		// The server found no worker on a cable. Ask from here as well: a
+		// cable that is plugged in but leads elsewhere, or to a worker set
+		// up before it served self-assigned addresses, looks the same to
+		// the server as no cable.
+		if _, err := cluster.FindCable(ctx, conf); err != nil && !errors.Is(err, cluster.ErrNoCable) {
+			row := strayCableRow(conf, cluster.SelfAssignedAddrs(), err)
+			r.warn("Route", row.Value, row.Why, row.Fix)
+		}
+	}
 	rdmaFix := "check /dev/infiniband and memlock on both machines; docker logs of the worker show the RDMA lines"
 	if osName == "darwin" {
 		rdmaFix = "RDMA needs macOS 26.2 or later and Thunderbolt 5 on both Macs, 'rdma_ctl enable' once in Recovery, 'ibv_devinfo -d rdma_enX' showing PORT_ACTIVE, and the address on the Thunderbolt port enX, not on bridge0"
@@ -403,7 +427,7 @@ func doctorWorker(ctx context.Context, r *report, m *mainOllama, c cluster.Worke
 		case fwOutdated:
 			r.warn("Firewall", "outdated rule", "The firewall rule on the worker leaves the ports of the extra RPC servers and of tensor parallelism open.", fix)
 		case fwAbsent:
-			r.warn("Firewall", "no rule", fmt.Sprintf("The worker listens only on %s, but any host there can use it (no authentication).", routeAddrs(conf)), fix)
+			r.warn("Firewall", "no rule", fmt.Sprintf("The worker listens only on %s, but any host there can use it (no authentication).", listenAddrs(conf)), fix)
 		case fwUnsupported:
 			r.warn("Firewall", "no firewall tool", "The worker has no iptables, nft or pf, so nothing limits its ports to this machine.", "install nftables or iptables on the worker, then: ollama cluster doctor")
 		default:
@@ -421,6 +445,23 @@ func configuredWorker(cfg *cluster.Config, w cluster.Worker) cluster.Worker {
 		}
 	}
 	return w
+}
+
+// checkedWorker is configuredWorker with the self-assigned cable the check
+// found: the configuration the server sends never carries it, and a model
+// loaded over it is named by its address.
+func checkedWorker(cfg *cluster.Config, c cluster.WorkerCheck) cluster.Worker {
+	conf := configuredWorker(cfg, c.Worker)
+	if !conf.AutoCable {
+		return conf
+	}
+	for _, s := range c.Routes {
+		if isCable(s.Kind) && s.SelfAssigned() {
+			rt := s.Route
+			return conf.WithCable(&rt)
+		}
+	}
+	return conf
 }
 
 func isCable(kind string) bool {
@@ -445,6 +486,9 @@ func routeWords(kind string) string {
 // local network only because the cable of the worker is unplugged.
 func routeInUse(conf, used cluster.Worker) string {
 	words := routeWords(used.Kind)
+	if isCable(used.Kind) && (cluster.Route{Kind: used.Kind, Addr: used.Addr}).SelfAssigned() {
+		words = "cable (USB-C)"
+	}
 	if used.Kind == cluster.RouteLAN && isCable(conf.Kind) {
 		words += ", cable not connected"
 	}
@@ -452,8 +496,12 @@ func routeInUse(conf, used cluster.Worker) string {
 }
 
 // routeLabel is a route in a doctor row: what it is and the worker address.
+// A self-assigned address changes with every plug, so the row says what it
+// is instead of leaving an unknown 169.254 address unexplained.
 func routeLabel(rt cluster.Route) string {
 	switch {
+	case isCable(rt.Kind) && rt.SelfAssigned():
+		return "cable " + rt.Addr + " (USB-C, self-assigned address)"
 	case isCable(rt.Kind):
 		return "cable " + rt.Addr
 	case rt.Kind == cluster.RouteLAN:
@@ -462,21 +510,18 @@ func routeLabel(rt cluster.Route) string {
 	return rt.Addr
 }
 
-// routeAddrs lists the addresses the worker listens on, each with what it
-// is on, so a local network address is never called a cable.
-func routeAddrs(conf cluster.Worker) string {
-	var parts []string
-	for _, rt := range conf.Routes() {
-		switch {
-		case isCable(rt.Kind):
-			parts = append(parts, "the cable address "+rt.Addr)
-		case rt.Kind == cluster.RouteLAN:
-			parts = append(parts, "the local network address "+rt.Addr)
-		default:
-			parts = append(parts, "the address "+rt.Addr)
-		}
+// checkRoutes is the routes of a worker as the server checked them: it
+// knows the self-assigned cable it found, which the configuration never
+// records. A check without routes falls back to the configured ones.
+func checkRoutes(conf cluster.Worker, c cluster.WorkerCheck) []cluster.Route {
+	if len(c.Routes) == 0 {
+		return conf.Routes()
 	}
-	return strings.Join(parts, " and ")
+	routes := make([]cluster.Route, len(c.Routes))
+	for i, s := range c.Routes {
+		routes[i] = s.Route
+	}
+	return routes
 }
 
 // routeState is what the check found on one configured route. A check from
@@ -493,20 +538,125 @@ func routeState(c cluster.WorkerCheck, rt cluster.Route) cluster.RouteState {
 // cableIdle reports whether the worker has a cable the check did not go
 // over and that does not look connected from the addresses of this machine.
 func cableIdle(conf cluster.Worker, c cluster.WorkerCheck) bool {
-	if !isCable(conf.Kind) {
-		return false
+	cable := false
+	for _, rt := range checkRoutes(conf, c) {
+		if !isCable(rt.Kind) {
+			continue
+		}
+		if s := routeState(c, rt); s.Used || s.Up {
+			return false
+		}
+		cable = true
 	}
-	s := routeState(c, conf.Routes()[0])
-	return !s.Used && !s.Up
+	return cable
 }
 
-// cableHint says which cable to plug. Only Thunderbolt and USB4 cables carry
-// a network between two Macs; an RDMA link elsewhere has its own cable.
+// cableHint says which cable to plug. Between two Macs any USB-C cable with
+// data wires brings up a link; an RDMA link elsewhere has its own cable.
 func cableHint(conf cluster.Worker, kind string) string {
-	if kind == cluster.RouteRDMA && conf.System() != "darwin" {
+	switch {
+	case kind == cluster.RouteRDMA && conf.System() != "darwin":
 		return "connect the direct cable between the machines"
+	case conf.AutoCable:
+		return "plug a USB-C cable between the Macs (any cable with data wires works; Thunderbolt 3/4/5 or USB4 loads models faster)"
 	}
-	return "plug a Thunderbolt 3/4/5 or USB4 cable between the machines; a USB-C charging cable is USB 2.0 and carries no network"
+	return "plug a Thunderbolt 3/4/5 or USB4 cable, or a network cable, between the machines"
+}
+
+// oneCable leaves one cable among the states of a worker that has both a
+// prepared cable with fixed addresses and a self-assigned one: the cables
+// that are used or connected, the used one first, else the first one, so
+// that an unplugged cable is reported once. Other routes follow as they
+// were.
+func oneCable(states []cluster.RouteState) []cluster.RouteState {
+	var cables, live, rest []cluster.RouteState
+	for _, s := range states {
+		switch {
+		case !isCable(s.Kind):
+			rest = append(rest, s)
+		case s.Used:
+			cables = append(cables, s)
+			live = append([]cluster.RouteState{s}, live...)
+		case s.Up:
+			cables = append(cables, s)
+			live = append(live, s)
+		default:
+			cables = append(cables, s)
+		}
+	}
+	if len(cables) < 2 {
+		return states
+	}
+	if len(live) == 0 {
+		live = cables[:1]
+	}
+	return append(live, rest...)
+}
+
+// strayCableRow is the doctor row for a cable with self-assigned addresses
+// (addrs, of this machine) on which the worker was not found.
+func strayCableRow(conf cluster.Worker, addrs []string, err error) routeRow {
+	host := conf.Host
+	if host == "" {
+		host = conf.Label()
+	}
+	target := conf.SSH
+	if target == "" {
+		target = "<user@host>"
+	}
+	return routeRow{
+		Level: "warn",
+		Value: fmt.Sprintf("a cable is plugged in here (%s), but %s does not answer on it", strings.Join(addrs, ", "), host),
+		Why:   fmt.Sprintf("This machine has a self-assigned address on a cable, but the worker was not found there: %v.", err),
+		Fix:   fmt.Sprintf("check that the cable goes to %s; a worker added before this version needs: ollama cluster add %s", host, target),
+	}
+}
+
+// usbHostData is the USB device tree of this Mac; tests replace it.
+var usbHostData = func(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "system_profiler", "SPUSBHostDataType").Output()
+	return string(out), err
+}
+
+// usbMacLinkSpeed is the link speed of the other Mac in the output of
+// system_profiler SPUSBHostDataType ("480 Mb/s"). Only the Mac that became
+// USB host lists the other one, as a block "Mac:"; without it the result is
+// empty.
+func usbMacLinkSpeed(out string) string {
+	indent := func(s string) int { return len(s) - len(strings.TrimLeft(s, " \t")) }
+	block := -1
+	for _, line := range strings.Split(out, "\n") {
+		text := strings.TrimSpace(line)
+		switch {
+		case text == "":
+		case text == "Mac:":
+			block = indent(line)
+		case block >= 0 && indent(line) <= block:
+			// the next device: the block ended without a speed
+			block = -1
+		case block >= 0:
+			if v, ok := strings.CutPrefix(text, "Link Speed:"); ok {
+				return strings.TrimSpace(v)
+			}
+		}
+	}
+	return ""
+}
+
+// usbCableNote warns about a USB 2.0 cable to the other Mac. It is empty
+// when the speed is unknown: the Mac that became USB device does not see
+// it.
+func usbCableNote(ctx context.Context) string {
+	if runtime.GOOS != "darwin" {
+		return ""
+	}
+	out, err := usbHostData(ctx)
+	if err != nil || usbMacLinkSpeed(out) != "480 Mb/s" {
+		return ""
+	}
+	return "USB 2.0 cable (480 Mb/s): fine for generation, slow for loading a model onto the worker; a USB 3, USB4 or Thunderbolt cable loads faster"
 }
 
 // routeRow is one "Route" row of doctor; Level is "ok", "info" or "warn".
@@ -514,18 +664,19 @@ type routeRow struct {
 	Level, Value, Why, Fix string
 }
 
-// routeRows says for each configured route of a worker whether models go
-// over it now and, when they do not, why. tbActive is whether a Thunderbolt
-// or USB4 cable has a link on this machine; the check only knows whether
-// this machine has the cable address.
+// routeRows says for each route of a worker whether models go over it now
+// and, when they do not, why. tbActive is whether a Thunderbolt or USB4
+// cable has a link on this machine; the check only knows whether this
+// machine has the cable address.
 func routeRows(conf cluster.Worker, c cluster.WorkerCheck, tbActive bool) []routeRow {
-	routes := conf.Routes()
+	routes := checkRoutes(conf, c)
 	states := make([]cluster.RouteState, len(routes))
 	used := false
 	for i, rt := range routes {
 		states[i] = routeState(c, rt)
 		used = used || states[i].Used
 	}
+	states = oneCable(states)
 	again := "ollama cluster add <user@host> (runs the setup again)"
 	if conf.SSH != "" {
 		again = "ollama cluster add " + conf.SSH + " (runs the setup again)"
@@ -535,7 +686,8 @@ func routeRows(conf cluster.Worker, c cluster.WorkerCheck, tbActive bool) []rout
 	for _, s := range states {
 		label := routeLabel(s.Route)
 		cable := isCable(s.Kind)
-		linked := s.Up || tbActive
+		// a Thunderbolt link says nothing about a self-assigned cable
+		linked := s.Up || tbActive && !s.SelfAssigned()
 		switch {
 		case s.Used:
 			rows = append(rows, routeRow{Level: "ok", Value: label + ", in use"})
@@ -544,6 +696,9 @@ func routeRows(conf cluster.Worker, c cluster.WorkerCheck, tbActive bool) []rout
 		// add what is known about each route.
 		case !used && cable && linked:
 			rows = append(rows, routeRow{Level: "info", Value: label + ", connected, no answer"})
+		case !used && cable && s.SelfAssigned():
+			// the address is the one 'add' saw; the next plug gives another
+			rows = append(rows, routeRow{Level: "info", Value: "USB-C cable not connected", Fix: cableHint(conf, s.Kind)})
 		case !used && cable:
 			rows = append(rows, routeRow{Level: "info", Value: label + ", not connected", Fix: cableHint(conf, s.Kind)})
 		case !used:
@@ -552,8 +707,11 @@ func routeRows(conf cluster.Worker, c cluster.WorkerCheck, tbActive bool) []rout
 		// Models go over the local network although the worker has a cable.
 		case cable && linked:
 			why := fmt.Sprintf("The cable is connected, but this machine has no address %s on it.", s.LocalAddr)
-			if s.Error != "" {
+			switch {
+			case s.Error != "":
 				why = fmt.Sprintf("The cable is connected, but the worker does not answer on %s (%s).", s.Addr, s.Error)
+			case s.Up:
+				why = fmt.Sprintf("The cable is connected, but the worker does not answer on %s.", s.Addr)
 			}
 			if c.Status != nil && !slices.Contains(c.Status.Addrs, s.Addr) {
 				why += fmt.Sprintf(" The worker has no cable address yet (it does not listen on %s).", s.Addr)

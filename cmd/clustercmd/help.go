@@ -30,18 +30,18 @@ var helpTexts = map[string]helpText{
 Reports the Ollama version and where it runs (Docker container or service),
 whether the build supports a second machine, the GPU and its backend (CUDA,
 ROCm, Vulkan, Metal or none), the direct link interfaces (a cable between two
-NVIDIA machines with RDMA, a Thunderbolt or USB4 cable between two Macs) and
-the model locations. Every problem comes with one sentence and the command
-that fixes it. Without a direct cable, Ethernet or Wi-Fi works too (--allow-lan
-on add), only slower.`,
+NVIDIA machines with RDMA, a Thunderbolt, USB4 or any other USB-C cable
+between two Macs) and the model locations. Every problem comes with one
+sentence and the command that fixes it. Without a direct cable, Ethernet or
+Wi-Fi works too (--allow-lan on add), only slower.`,
 		example: `  ollama cluster init`,
 	},
 	"add": {
 		group: "machines",
 		long: `Attach a second machine to this Ollama: another Linux box with any GPU
 (CUDA, ROCm, Vulkan or CPU only) or a Mac with Apple Silicon, ideally on a
-direct cable (a network cable with RDMA, or Thunderbolt or USB4 between two
-Macs).
+direct cable (a network cable with RDMA, or Thunderbolt, USB4 or any other
+USB-C cable between two Macs).
 
 What it does, in order:
   1. checks both machines (OS, GPU, memory, disk, Docker, the direct link
@@ -68,23 +68,29 @@ Running it again finishes an interrupted run or confirms that everything is
 set. Applications keep using the same address and port. Undo with
 'ollama cluster remove'.
 
-Two Macs on a Thunderbolt 3/4/5 or USB4 cable (the USB-C charging cable is
-USB 2.0 and carries no network): add creates a network service "Ollama
+Two Macs: any USB-C cable with data wires between them is a cable route.
+On a Thunderbolt 3/4/5 or USB4 cable add creates a network service "Ollama
 cluster" on the Thunderbolt Bridge of both Macs with fixed addresses
 (10.100.48.1 here, 10.100.48.2 there, or the next free 10.100.x.0/24),
 without sudo; the system's own Thunderbolt Bridge service stays as it is.
-'ollama cluster remove' deletes the service. Without the cable add stops and
-asks for it, unless --allow-lan is given.
+'ollama cluster remove' deletes the service. On any other USB-C cable
+nothing is set up: the addresses are self-assigned (169.254.x.x) and change
+when the cable is plugged in again, so the worker is found on the cable by
+its Bonjour name (name.local) at every model load, and its firewall rule
+admits 169.254.0.0/16. A USB 2.0 (charging) cable is 480 Mb/s: fine for
+generation, slow for loading a model onto the worker; a Thunderbolt or USB4
+cable loads faster. Without a cable add stops and asks for it, unless
+--allow-lan is given.
 
 --allow-lan also uses the local network: as the only route for a worker
 without a cable, or next to the cable as a second route. Each model load
 takes the cable while it is plugged in and the local network while it is
 not; a loaded model stays on the route it started on until it unloads. Added
 without the cable, the cable is prepared too and used from the first load
-after it is plugged in. The RPC server has no authentication, so with
---allow-lan its port is on the local network, limited to this machine only
-by the firewall rule. 'ollama cluster doctor' shows each route and which
-one is in use.
+after it is plugged in, any USB-C cable between two Macs included. The RPC
+server has no authentication, so with --allow-lan its port is on the local
+network, limited to this machine only by the firewall rule. 'ollama cluster
+doctor' shows each route and which one is in use.
 
 The worker runs in Docker when Docker is available on the second machine and
 Ollama here runs in Docker; otherwise natively (--mode): a systemd user
@@ -92,7 +98,7 @@ service on Linux, a LaunchAgent on macOS (it needs a logged-in user, so turn
 on automatic login and keep the Mac from sleeping).`,
 		example: `  ollama cluster add jarek@10.100.48.2
   ollama cluster add jarek@10.100.48.2 --image ollama-cluster:0.40.3-cluster
-  ollama cluster add admin@other-mac.local   # two Macs on a Thunderbolt or USB4 cable
+  ollama cluster add admin@other-mac.local   # two Macs on a Thunderbolt, USB4 or other USB-C cable
   ollama cluster add admin@other-mac.local --allow-lan   # the cable, and Wi-Fi while it is unplugged
   ollama cluster add jarek@10.100.48.2 --package dist/ollama-cluster-linux-arm64.tgz   # Mac head, Linux worker
   ollama cluster add jarek@10.100.48.2 --context 0 --yes   # keep the context unlimited, no question`,
@@ -134,13 +140,16 @@ normally never run it by hand.
 
 The worker starts ggml-rpc-server from the same build, listening only on the
 addresses of its routes (--addr, repeatable, best route first: the cable,
-then the local network), restarts it when it exits, and answers on the
-status port with its version, llama.cpp build, devices (CUDA, ROCm, Vulkan,
-Metal or CPU), free memory, connected clients, transport and the addresses
-it listens on now. The RPC server has no authentication, so 'add' limits its
-ports to the head with the firewall.`,
+then the local network; with --auto-cable also on the self-assigned
+169.254.x.x addresses of its wired interfaces while they exist, so a USB-C
+cable between two Macs needs no --addr), restarts it when it exits, and
+answers on the status port with its version, llama.cpp build, devices (CUDA,
+ROCm, Vulkan, Metal or CPU), free memory, connected clients, transport and
+the addresses it listens on now. The RPC server has no authentication, so
+'add' limits its ports to the head with the firewall.`,
 		example: `  ollama cluster worker --addr 10.100.48.2
-  ollama cluster worker --addr 10.100.48.2 --addr 192.168.1.20   # cable first, then the local network`,
+  ollama cluster worker --addr 10.100.48.2 --addr 192.168.1.20   # cable first, then the local network
+  ollama cluster worker --auto-cable --addr 192.168.1.20   # a USB-C cable between two Macs, then the local network`,
 	},
 	"status": {
 		group: "inspect",

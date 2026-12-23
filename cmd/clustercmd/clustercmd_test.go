@@ -94,6 +94,41 @@ func TestFindLink(t *testing.T) {
 	if l := findLinks(macL[:1], macR[:1], "", true); len(l) != 1 || l[0].Kind != cluster.RouteLAN || l[0].Describe() != "local network" {
 		t.Fatalf("Wi-Fi with allowLAN: %+v", l)
 	}
+
+	// A USB-C cable between two Macs: the USB host side (en19, in no
+	// hardware port) and "Ethernet Adapter (en5)" on the other Mac, both
+	// with self-assigned addresses.
+	usbL, usbR := iface("en19", "169.254.253.154/16", ""), iface("en5", "169.254.190.5/16", "")
+	usbL.Port, usbR.Port = portUSB, portUSB
+	l = findLinks(append(macL[:1:1], usbL), append(macR[:1:1], usbR), "", false)
+	if len(l) != 1 || l[0].Kind != cluster.RouteDirect || !l[0].SelfAssigned() || l[0].Describe() != "USB-C cable, TCP" || l[0].Remote.Name != "en5" {
+		t.Fatalf("USB-C cable: %+v", l)
+	}
+	// Self-assigned addresses with Wi-Fi on one end are no cable.
+	wifiL := usbL
+	wifiL.Port = portWiFi
+	if l := findLinks([]netIf{wifiL}, []netIf{usbR}, "", false); len(l) != 0 {
+		t.Fatalf("169.254 over Wi-Fi must not be a cable: %+v", l)
+	}
+	// A USB Ethernet adapter with an address from a network is the local network.
+	adL, adR := iface("en7", "192.168.2.10/24", ""), iface("en8", "192.168.2.11/24", "")
+	adL.Port, adR.Port = portUSB, portUSB
+	if l := findLinks([]netIf{adL}, []netIf{adR}, "", false); len(l) != 0 {
+		t.Fatalf("USB adapter on a network must not be a cable: %+v", l)
+	}
+	if l := findLinks([]netIf{adL}, []netIf{adR}, "", true); len(l) != 1 || l[0].Kind != cluster.RouteLAN {
+		t.Fatalf("USB adapter with allowLAN: %+v", l)
+	}
+	// A Thunderbolt cable with fixed addresses beats the USB-C cable.
+	l = findLinks([]netIf{usbL, tbL}, []netIf{usbR, tbR}, "", false)
+	if len(l) != 1 || l[0].Remote.Addr.String() != "10.0.7.2" || l[0].Describe() != "Thunderbolt/USB4 cable, TCP" {
+		t.Fatalf("Thunderbolt over USB-C: %+v", l)
+	}
+	// Self-assigned on Thunderbolt Bridge beats self-assigned on USB.
+	l = findLinks([]netIf{usbL, selfL}, []netIf{usbR, selfR}, "", false)
+	if len(l) != 1 || l[0].Remote.Name != "bridge0" {
+		t.Fatalf("bridge over USB-C: %+v", l)
+	}
 }
 
 func TestParseRepoTag(t *testing.T) {

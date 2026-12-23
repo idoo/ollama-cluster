@@ -133,13 +133,22 @@ type netIf struct {
 
 	// Port is the kind of port: portThunderbolt for a Thunderbolt/USB4
 	// network port (macOS "Thunderbolt N", Linux thunderbolt-net),
-	// portBridge for the macOS Thunderbolt Bridge (bridge0), empty otherwise.
+	// portBridge for the macOS Thunderbolt Bridge (bridge0), portUSB for a
+	// USB network link, portWiFi for Wi-Fi, empty otherwise.
 	Port string
 }
 
 const (
 	portThunderbolt = "thunderbolt"
 	portBridge      = "bridge"
+
+	// portUSB is a USB network link: the USB-C port of an Apple silicon Mac
+	// that another computer is plugged into ("Ethernet Adapter (enN)"), the
+	// interface that computer gets for it, or a USB Ethernet adapter.
+	portUSB = "usb"
+
+	// portWiFi is a wireless interface: never a cable.
+	portWiFi = "wifi"
 )
 
 // localLinkInterfaces lists this machine's IPv4 interfaces with the same
@@ -165,7 +174,12 @@ func localLinkInterfaces() []netIf {
 		}
 		dev, port := "", ""
 		if runtime.GOOS == "darwin" {
-			port = ports[iface.Name]
+			var listed bool
+			if port, listed = ports[iface.Name]; !listed {
+				// The Mac that became USB host of a Mac-to-Mac cable gets
+				// an interface (en19) that is in no hardware port.
+				port = portFromIfconfig(ifconfigVerbose(iface.Name))
+			}
 			if active["rdma_"+iface.Name] {
 				dev = "rdma_" + iface.Name
 			}
@@ -217,18 +231,68 @@ func rdmaDevice(iface string) string {
 	return entries[0].Name()
 }
 
-// linuxPort reports a Thunderbolt/USB4 network port (thunderbolt-net).
-func linuxPort(iface string) string {
-	drv, _ := os.Readlink(filepath.Join("/sys/class/net", iface, "device", "driver"))
-	if strings.HasPrefix(iface, "thunderbolt") || filepath.Base(drv) == "thunderbolt-net" {
-		return portThunderbolt
+// ifconfigVerbose returns `ifconfig -v <name>`, whose "type:" line names the
+// kind of an interface that networksetup does not list. A var for tests.
+var ifconfigVerbose = func(name string) string {
+	out, _ := exec.Command("ifconfig", "-v", name).Output()
+	return string(out)
+}
+
+// portFromIfconfig reads the port kind from the "type:" line of
+// `ifconfig -v`: "USB Ethernet" and "Wi-Fi" matter, "IP over Thunderbolt"
+// interfaces are always in a hardware port.
+func portFromIfconfig(out string) string {
+	sc := bufio.NewScanner(strings.NewReader(out))
+	for sc.Scan() {
+		switch strings.TrimSpace(sc.Text()) {
+		case "type: USB Ethernet":
+			return portUSB
+		case "type: Wi-Fi":
+			return portWiFi
+		}
 	}
 	return ""
 }
 
-// parseHardwarePorts maps macOS devices to port kinds from
-// `networksetup -listallhardwareports`: "Thunderbolt N" is a Thunderbolt
-// port, "Thunderbolt Bridge" (bridge0) bonds them.
+// linuxPort reports a Thunderbolt/USB4 network port (thunderbolt-net) or a
+// wireless interface.
+func linuxPort(iface string) string {
+	dir := filepath.Join("/sys/class/net", iface)
+	drv, _ := os.Readlink(filepath.Join(dir, "device", "driver"))
+	if strings.HasPrefix(iface, "thunderbolt") || filepath.Base(drv) == "thunderbolt-net" {
+		return portThunderbolt
+	}
+	for _, f := range []string{"wireless", "phy80211"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err == nil {
+			return portWiFi
+		}
+	}
+	return ""
+}
+
+// hardwarePortKind is the port kind of a macOS hardware port name:
+// "Thunderbolt N" is a Thunderbolt port, "Thunderbolt Bridge" (bridge0)
+// bonds them, "Ethernet Adapter (enN)" is the USB-C port of an Apple silicon
+// Mac that another computer is plugged into, and a name with "USB" is a USB
+// Ethernet adapter.
+func hardwarePortKind(name string) string {
+	switch {
+	case name == "Thunderbolt Bridge":
+		return portBridge
+	case strings.HasPrefix(name, "Thunderbolt"):
+		return portThunderbolt
+	case name == "Wi-Fi" || name == "AirPort":
+		return portWiFi
+	case strings.HasPrefix(name, "Ethernet Adapter (en") || strings.Contains(name, "USB"):
+		return portUSB
+	}
+	return ""
+}
+
+// parseHardwarePorts maps every device of
+// `networksetup -listallhardwareports` to its port kind (hardwarePortKind),
+// empty for a plain port such as built-in Ethernet. A device that is not in
+// the map is in no hardware port.
 func parseHardwarePorts(out string) map[string]string {
 	ports := map[string]string{}
 	var name string
@@ -238,12 +302,7 @@ func parseHardwarePorts(out string) map[string]string {
 		if v, ok := strings.CutPrefix(line, "Hardware Port: "); ok {
 			name = v
 		} else if dev, ok := strings.CutPrefix(line, "Device: "); ok {
-			switch {
-			case name == "Thunderbolt Bridge":
-				ports[dev] = portBridge
-			case strings.HasPrefix(name, "Thunderbolt"):
-				ports[dev] = portThunderbolt
-			}
+			ports[dev] = hardwarePortKind(name)
 		}
 	}
 	if _, ok := ports["bridge0"]; !ok {
@@ -271,8 +330,9 @@ func parseActiveRDMA(out string) map[string]bool {
 }
 
 // remoteInterfacesScript prints "name addr/prefix rdma-device port" per IPv4
-// address on the worker, "-" for no RDMA device or plain port. On macOS the
-// netmask is hex (0xffffff00) and is turned into a prefix length.
+// address on the worker, "-" for no RDMA device or plain port; the port is
+// one of the port* constants, by the rules of localLinkInterfaces. On macOS
+// the netmask is hex (0xffffff00) and is turned into a prefix length.
 const remoteInterfacesScript = `
 if [ "$(uname -s)" = Darwin ]; then
   ports=$(networksetup -listallhardwareports 2>/dev/null | awk '/^Hardware Port:/{sub(/^Hardware Port: /,""); p=$0} /^Device:/{print $2 " " p}')
@@ -282,6 +342,15 @@ if [ "$(uname -s)" = Darwin ]; then
     case "$hw" in
       "Thunderbolt Bridge") port=bridge ;;
       Thunderbolt*) port=thunderbolt ;;
+      Wi-Fi|AirPort) port=wifi ;;
+      "Ethernet Adapter (en"*|*USB*) port=usb ;;
+      "")
+        # In no hardware port: the USB host side of a Mac-to-Mac cable.
+        case "$(ifconfig -v "$name" 2>/dev/null | sed -n 's/^[[:space:]]*type: //p' | head -1)" in
+          "USB Ethernet") port=usb ;;
+          Wi-Fi) port=wifi ;;
+          *) port=- ;;
+        esac ;;
       *) port=- ;;
     esac
     [ "$name" = bridge0 ] && port=bridge
@@ -298,6 +367,7 @@ else
     port=-
     case $name in thunderbolt*) port=thunderbolt ;; esac
     [ "$(basename "$(readlink /sys/class/net/"$name"/device/driver 2>/dev/null)")" = thunderbolt-net ] && port=thunderbolt
+    if [ -e /sys/class/net/"$name"/wireless ] || [ -e /sys/class/net/"$name"/phy80211 ]; then port=wifi; fi
     echo "$name $addr ${dev:--} $port"
   done
 fi
@@ -339,13 +409,28 @@ func (p linkPair) Route() cluster.Route {
 	return cluster.Route{Kind: p.Kind, Addr: p.Remote.Addr.String(), LocalAddr: p.Local.Addr.String()}
 }
 
+// SelfAssigned reports a link whose addresses the system assigned itself
+// (169.254.x.x) on either end: they change when the cable is plugged in
+// again, so the worker is found on it by name (cluster.Worker.AutoCable).
+func (p linkPair) SelfAssigned() bool {
+	return p.Local.Addr.IsLinkLocalUnicast() || p.Remote.Addr.IsLinkLocalUnicast()
+}
+
+// usb reports a link over a USB network port on either end.
+func (p linkPair) usb() bool {
+	return p.Local.Port == portUSB || p.Remote.Port == portUSB
+}
+
 // Describe names the link for messages, e.g. "RDMA rocep1s0f0 <-> rocep1s0f0",
-// "Thunderbolt/USB4 cable, TCP" or "local network".
+// "Thunderbolt/USB4 cable, TCP", "USB-C cable, TCP" or "local network".
 func (p linkPair) Describe() string {
 	switch p.Kind {
 	case cluster.RouteRDMA:
 		return "RDMA " + p.Local.RDMADev + " <-> " + p.Remote.RDMADev
 	case cluster.RouteDirect:
+		if p.usb() {
+			return "USB-C cable, TCP"
+		}
 		return "Thunderbolt/USB4 cable, TCP"
 	}
 	return "local network"
@@ -357,14 +442,22 @@ func selfAssigned(ip net.IP) bool {
 	return ip.IsLinkLocalUnicast()
 }
 
+// cablePort reports a port that only ever carries a cable to another
+// computer: Thunderbolt/USB4 or the Thunderbolt Bridge.
+func cablePort(port string) bool {
+	return port == portThunderbolt || port == portBridge
+}
+
 // linkAdvice returns one sentence on how to make the link better or stable,
 // or "" when there is nothing to change. rdma says that RDMA over
 // Thunderbolt is enabled on both ends: only then is the bridge in the way.
+// A USB-C cable gets no advice on its addresses: the Mac that is USB host
+// cannot keep a fixed one, and the worker is found on it by name.
 func linkAdvice(p linkPair, rdma bool) string {
 	if p.Kind == cluster.RouteLAN {
 		return ""
 	}
-	if selfAssigned(p.Local.Addr) || selfAssigned(p.Remote.Addr) {
+	if !p.usb() && (selfAssigned(p.Local.Addr) || selfAssigned(p.Remote.Addr)) {
 		return "the 169.254 address of the cable is self-assigned and changes after a reboot: set a fixed address on both ends"
 	}
 	if rdma && (p.Local.Port == portBridge || p.Remote.Port == portBridge) {
@@ -374,23 +467,31 @@ func linkAdvice(p linkPair, rdma bool) string {
 }
 
 // cableRank orders cable pairs, lower is better: RDMA, then a cable with
-// fixed addresses, then one on self-assigned addresses, which works now but
-// not after a reboot.
+// fixed addresses, then self-assigned addresses on Thunderbolt, then
+// self-assigned addresses on anything else (a USB-C cable, 480 Mb/s with a
+// USB 2.0 one).
 func cableRank(p linkPair) int {
 	switch {
 	case p.Kind == cluster.RouteRDMA:
 		return 0
-	case selfAssigned(p.Local.Addr) || selfAssigned(p.Remote.Addr):
+	case !selfAssigned(p.Local.Addr) && !selfAssigned(p.Remote.Addr):
+		return 1
+	case cablePort(p.Local.Port) && cablePort(p.Remote.Port):
 		return 2
 	}
-	return 1
+	return 3
 }
 
 // findLinks matches local and remote interfaces on the same subnet and
-// returns the links to use, best first: at most one cable (RDMA on both
-// ends, else Thunderbolt/USB4 ports on both ends, TCP) and, with allowLAN,
-// at most one shared LAN subnet. wantAddr selects the remote address: the
-// cable with that address, else the LAN with it, and nothing else.
+// returns the links to use, best first: at most one cable and, with
+// allowLAN, at most one shared LAN subnet. A cable is RDMA on both ends,
+// else Thunderbolt/USB4 ports on both ends (TCP), else self-assigned
+// addresses on both ends away from Wi-Fi: nothing but a cable between two
+// computers leaves both without an address from a network, and that is how
+// a USB-C cable between two Macs shows up whatever the ports are called. A
+// USB Ethernet adapter with an address from a network is the local network.
+// wantAddr selects the remote address: the cable with that address, else
+// the LAN with it, and nothing else.
 func findLinks(local, remote []netIf, wantAddr string, allowLAN bool) []linkPair {
 	var cable, lan *linkPair
 	for _, r := range remote {
@@ -405,7 +506,9 @@ func findLinks(local, remote []netIf, wantAddr string, allowLAN bool) []linkPair
 			switch {
 			case l.RDMADev != "" && r.RDMADev != "":
 				p.Kind = cluster.RouteRDMA
-			case l.Port != "" && r.Port != "":
+			case cablePort(l.Port) && cablePort(r.Port):
+				p.Kind = cluster.RouteDirect
+			case selfAssigned(l.Addr) && selfAssigned(r.Addr) && l.Port != portWiFi && r.Port != portWiFi:
 				p.Kind = cluster.RouteDirect
 			default:
 				p.Kind = cluster.RouteLAN

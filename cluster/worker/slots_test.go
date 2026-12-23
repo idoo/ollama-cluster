@@ -3,8 +3,10 @@ package worker
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -80,13 +82,26 @@ func testWorker(t *testing.T, maxSlots int) (*Worker, *fakeSockets, *time.Time) 
 const (
 	cableAddr = "10.100.48.2"
 	lanAddr   = "192.168.1.20"
+	// selfAddr and selfAddr2 are the self-assigned addresses of a USB-C
+	// cable before and after it is plugged in again.
+	selfAddr  = "169.254.10.2"
+	selfAddr2 = "169.254.20.3"
 )
 
 // routeWorker returns a worker on a cable and a LAN route whose first slot
 // runs under supervise, on the addresses present.
 func routeWorker(t *testing.T, maxSlots int, present ...string) (*Worker, *fakeSockets, *fakeAddrs, func() int) {
 	t.Helper()
-	w := newWorker(Options{Addrs: []string{cableAddr, lanAddr}, MaxSlots: maxSlots, SlotIdle: time.Minute})
+	return supervisedWorker(t, Options{Addrs: []string{cableAddr, lanAddr}, MaxSlots: maxSlots, SlotIdle: time.Minute}, present...)
+}
+
+// supervisedWorker returns a worker whose first slot runs under supervise, on
+// the addresses present. They are also what the machine reports as
+// self-assigned: the worker keeps only those in 169.254.0.0/16, as the real
+// list holds nothing else.
+func supervisedWorker(t *testing.T, opts Options, present ...string) (*Worker, *fakeSockets, *fakeAddrs, func() int) {
+	t.Helper()
+	w := newWorker(opts)
 	w.poll = 10 * time.Millisecond
 	sockets := &fakeSockets{listening: map[int]bool{}, clients: map[int]int{}}
 	addrs := &fakeAddrs{addrs: present}
@@ -98,6 +113,7 @@ func routeWorker(t *testing.T, maxSlots int, present ...string) (*Worker, *fakeS
 	w.devices = func(context.Context) ([]cluster.RemoteDevice, error) {
 		return []cluster.RemoteDevice{{Name: "CUDA0", TotalMemory: 1 << 30, FreeMemory: 1 << 30}}, nil
 	}
+	w.selfAssigned = addrs.get
 	w.run = func(ctx context.Context, s *slot) error {
 		mu.Lock()
 		starts++
@@ -388,5 +404,167 @@ func TestAcquireRefusesAddressOutsideRoutes(t *testing.T) {
 	}
 	if n := slotCount(w); n != 1 {
 		t.Fatalf("started a slot for a foreign address")
+	}
+}
+
+// statusListeners makes the status listeners of w loopback ones that record
+// the address they were asked for, and returns a sync that runs
+// syncListeners once and returns the addresses listened on.
+func statusListeners(t *testing.T, w *Worker) func() []string {
+	t.Helper()
+	w.listen = func(network, address string) (net.Listener, error) {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			return nil, err
+		}
+		if ip := net.ParseIP(host); ip == nil || ip.IsUnspecified() {
+			t.Errorf("listen on %s", address)
+		}
+		return net.Listen(network, "127.0.0.1:0")
+	}
+	srv := &http.Server{Handler: w.handler()}
+	listeners := map[string]net.Listener{}
+	t.Cleanup(func() {
+		_ = srv.Close()
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+	})
+	return func() []string {
+		t.Helper()
+		if err := w.syncListeners(srv, listeners, w.usableAddrs()); err != nil {
+			t.Fatal(err)
+		}
+		got := w.snapshot().Addrs
+		if len(got) != len(listeners) {
+			t.Fatalf("status lists %v, listeners on %d addresses", got, len(listeners))
+		}
+		for _, a := range got {
+			if listeners[a] == nil {
+				t.Fatalf("status lists %s without a listener", a)
+			}
+		}
+		return got
+	}
+}
+
+// requestOn is an acquire request that came in on addr.
+func requestOn(addr string) *http.Request {
+	r := httptest.NewRequest(http.MethodPost, "/v1/slots/acquire", nil)
+	local := &net.TCPAddr{IP: net.ParseIP(addr), Port: cluster.DefaultStatusPort}
+	return r.WithContext(context.WithValue(r.Context(), http.LocalAddrContextKey, local))
+}
+
+func TestAutoCableWaitsForSelfAssignedAddr(t *testing.T) {
+	w, _, addrs, starts := supervisedWorker(t, Options{AutoCable: true, MaxSlots: 1})
+	sync := statusListeners(t, w)
+	time.Sleep(100 * time.Millisecond) // several polls
+	st := w.snapshot()
+	if st.Running || st.Restarts != 0 || !strings.HasPrefix(st.LastError, "no route is up") {
+		t.Fatalf("without an address: %+v", st)
+	}
+	if n := starts(); n != 0 {
+		t.Fatalf("rpc server started %d times without an address", n)
+	}
+	if got := sync(); len(got) != 0 {
+		t.Fatalf("status server listens on %v without an address", got)
+	}
+
+	addrs.set(selfAddr) // the USB-C cable is plugged in
+	st = waitFor(t, w, "first slot on the cable", runningOn(selfAddr))
+	if st.Restarts != 0 || st.LastError != "" {
+		t.Fatalf("waiting counted as a failure: %+v", st)
+	}
+	if got := sync(); !slices.Equal(got, []string{selfAddr}) {
+		t.Fatalf("status server listens on %v, want %s", got, selfAddr)
+	}
+}
+
+// Plugged in again, the cable may bring another self-assigned address: the
+// status server follows it, an idle RPC server moves at the next request on
+// it, and a model on the old one is given up after the grace.
+func TestAutoCableFollowsChangedAddr(t *testing.T) {
+	w, sockets, addrs, _ := supervisedWorker(t, Options{AutoCable: true, MaxSlots: 1}, selfAddr)
+	w.goneGrace = 30 * time.Millisecond
+	sync := statusListeners(t, w)
+	waitFor(t, w, "first slot on the cable", runningOn(selfAddr))
+	if got := sync(); !slices.Equal(got, []string{selfAddr}) {
+		t.Fatalf("status server listens on %v", got)
+	}
+
+	addrs.set(selfAddr2)
+	if got := sync(); !slices.Equal(got, []string{selfAddr2}) {
+		t.Fatalf("after the address changed the status server listens on %v", got)
+	}
+	addr, err := w.requestAddr(requestOn(selfAddr2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := w.acquire(t.Context(), addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lease.Index != 0 || lease.Endpoint != selfAddr2+":50052" {
+		t.Fatalf("got %+v, want the first slot moved to the new address", lease)
+	}
+
+	sockets.set(cluster.DefaultRPCPort, true, 1) // a model on it
+	addrs.set(selfAddr)                          // plugged in again, the old address is back
+	w.rehome(w.presentAddrs())
+	if st := w.snapshot(); !runningOn(selfAddr2)(st) {
+		t.Fatalf("the model was given up before the grace: %+v", st)
+	}
+	time.Sleep(40 * time.Millisecond)
+	w.rehome(w.presentAddrs())
+	st := waitFor(t, w, "first slot on the address now", runningOn(selfAddr))
+	if st.Clients != 0 || st.Restarts != 0 {
+		t.Fatalf("after the move: %+v", st)
+	}
+	if got := sync(); !slices.Equal(got, []string{selfAddr}) {
+		t.Fatalf("status server listens on %v", got)
+	}
+}
+
+func TestAutoCableRefusesAddrNotOnMachine(t *testing.T) {
+	w := newWorker(Options{AutoCable: true})
+	w.selfAssigned = func() []string { return []string{selfAddr} }
+	if got, err := w.requestAddr(requestOn(selfAddr)); err != nil || got != selfAddr {
+		t.Fatalf("request on the cable: %q, %v", got, err)
+	}
+	if _, err := w.requestAddr(requestOn(selfAddr2)); err == nil {
+		t.Fatal("request on a self-assigned address this machine does not have was accepted")
+	}
+	w.selfAssigned = func() []string { return nil }
+	_, err := w.requestAddr(requestOn(selfAddr))
+	if err == nil {
+		t.Fatal("request on a self-assigned address that went away was accepted")
+	}
+	if !strings.Contains(err.Error(), "no self-assigned address") {
+		t.Fatalf("error does not say why: %v", err)
+	}
+
+	// without AutoCable a self-assigned address is no route, even when present
+	w = newWorker(Options{Addrs: []string{lanAddr}})
+	w.localAddrs = func() []string { return []string{lanAddr, selfAddr} }
+	w.selfAssigned = func() []string { return []string{selfAddr} }
+	if got := statusListeners(t, w)(); !slices.Equal(got, []string{lanAddr}) {
+		t.Fatalf("status server listens on %v, want only %s", got, lanAddr)
+	}
+	if _, err := w.requestAddr(requestOn(selfAddr)); err == nil {
+		t.Fatal("request on a self-assigned address accepted without AutoCable")
+	}
+}
+
+func TestAutoCableListsFixedAddrsFirst(t *testing.T) {
+	w := newWorker(Options{Addrs: []string{lanAddr}, AutoCable: true})
+	w.localAddrs = func() []string { return []string{selfAddr2, "10.0.0.9", lanAddr, selfAddr} }
+	// only 169.254 addresses are taken from the self-assigned list
+	w.selfAssigned = func() []string { return []string{selfAddr2, "10.0.0.9", selfAddr, selfAddr2} }
+	want := []string{lanAddr, selfAddr, selfAddr2}
+	if got := statusListeners(t, w)(); !slices.Equal(got, want) {
+		t.Fatalf("status server listens on %v, want %v", got, want)
+	}
+	if got := bestAddr(w.usableAddrs()); got != lanAddr {
+		t.Fatalf("best address %s, want the fixed one", got)
 	}
 }

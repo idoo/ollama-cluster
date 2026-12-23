@@ -10,9 +10,9 @@ A fork of [Ollama](https://github.com/ollama/ollama) that adds `ollama cluster`:
 
 Built and tested on two NVIDIA DGX Spark (ASUS Ascent GX10) connected with a direct 200 Gb/s cable. The fork follows upstream `main`; the current build is Ollama 0.40.4 plus upstream changes up to 2026-10-17, with llama.cpp b11669.
 
-Platforms: Linux with CUDA, ROCm, Vulkan or the CPU only (Docker image or native service), macOS on Apple Silicon (Metal, native LaunchAgent, Thunderbolt/USB4 cable or LAN link, RDMA over Thunderbolt 5), and mixed pairs such as a Mac with a Linux worker ([Macs](docs/cluster.md#macs), [mixed pairs](docs/cluster.md#mixed-pairs-and-other-linux-machines)). Windows builds but is not a cluster target.
+Platforms: Linux with CUDA, ROCm, Vulkan or the CPU only (Docker image or native service), macOS on Apple Silicon (Metal, native LaunchAgent, Thunderbolt, USB4 or any other USB-C cable or LAN link, RDMA over Thunderbolt 5), and mixed pairs such as a Mac with a Linux worker ([Macs](docs/cluster.md#macs), [mixed pairs](docs/cluster.md#mixed-pairs-and-other-linux-machines)). Windows builds but is not a cluster target.
 
-Two Macs on a Thunderbolt 3/4/5 or USB4 cable need no network setup: `ollama cluster add user@other-mac.local` gives the cable fixed addresses on both Macs. With `--allow-lan` the local network is kept as a second route, so models load over the cable while it is plugged in and over Wi-Fi or Ethernet while it is not ([Two Macs and a USB-C cable](docs/cluster.md#two-macs-and-a-usb-c-cable)).
+Two Macs need no network setup with any USB-C cable between them: `ollama cluster add user@other-mac.local` uses the cable as it is; a Thunderbolt 3/4/5 or USB4 cable is faster and gets fixed addresses on both Macs, a USB 2.0 charging cable gives 480 Mb/s. With `--allow-lan` the local network is kept as a second route, so models load over the cable while it is plugged in and over Wi-Fi or Ethernet while it is not ([Two Macs and a USB-C cable](docs/cluster.md#two-macs-and-a-usb-c-cable)).
 
 > **Note:** the "Download" section further down is the upstream Ollama README. Those installers and the `ollama/ollama` Docker image install the official Ollama, **without** the cluster. To get `ollama cluster`, build the image from this repository as below.
 

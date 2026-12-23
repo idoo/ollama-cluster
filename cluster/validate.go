@@ -19,6 +19,7 @@ var (
 	sshTarget = regexp.MustCompile(`^[A-Za-z0-9._][A-Za-z0-9._-]*@[A-Za-z0-9.:_-]+$`)
 	plainName = regexp.MustCompile(`^[A-Za-z0-9._-]*$`)
 	imageRef  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/:@-]*$`)
+	hostLabel = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?$`)
 )
 
 // Validate checks that the worker fields are safe to use in commands.
@@ -56,6 +57,11 @@ func (w Worker) Validate() error {
 			return fmt.Errorf("worker %s: lan local_addr must be an IP address, got %q", label, w.LAN.LocalAddr)
 		}
 	}
+	// Host is resolved on every LoadConfig and without it a worker with
+	// AutoCable is never found on its cable.
+	if (w.AutoCable || w.Host != "") && !plainHost(w.Host) {
+		return fmt.Errorf("worker %s: host must be the Bonjour name of the worker, e.g. air.local, got %q: run 'ollama cluster add' for it again", label, w.Host)
+	}
 	for _, p := range []int{w.RPCPort, w.StatusPort} {
 		if p < 0 || p > 65535 {
 			return fmt.Errorf("worker %s: port %d is out of range", label, p)
@@ -86,6 +92,20 @@ func (w Worker) Validate() error {
 		return fmt.Errorf("worker %s: arch must be amd64 or arm64, got %q", label, w.Arch)
 	}
 	return nil
+}
+
+// plainHost reports whether host is a host name of letters, digits, '-' and
+// '.', e.g. "air.local".
+func plainHost(host string) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	for _, l := range strings.Split(host, ".") {
+		if !hostLabel.MatchString(l) {
+			return false
+		}
+	}
+	return true
 }
 
 // A location is mounted into the Ollama container read-write (or read by a

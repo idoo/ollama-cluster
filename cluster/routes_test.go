@@ -186,6 +186,30 @@ func TestVerifyEndpointsLAN(t *testing.T) {
 	}
 }
 
+// The endpoint of a loaded model is up only while this machine has its own
+// end of that route: an unplugged cable takes the address away without a
+// word on the connection, and the runner is stopped by this answer.
+func TestEndpointUp(t *testing.T) {
+	saveRouteConfig(t)
+	cableSlot, lanSlot := "10.100.48.2:50054", "192.168.1.20:50052"
+
+	fakeRoutes(t, []string{"10.100.48.1", "192.168.1.10"})
+	if !EndpointUp(cableSlot) || !EndpointUp(lanSlot) {
+		t.Fatal("both routes are plugged")
+	}
+	fakeRoutes(t, []string{"192.168.1.10"})
+	if EndpointUp(cableSlot) {
+		t.Error("the cable is unplugged, its endpoint must be gone")
+	}
+	if !EndpointUp(lanSlot) {
+		t.Error("the local network is still there")
+	}
+	// a self-assigned cable plugged in again with other addresses
+	if EndpointUp("169.254.190.5:50052") {
+		t.Error("an address of no route counts as up")
+	}
+}
+
 func TestReleasedOverLAN(t *testing.T) {
 	fakeRoutes(t, []string{"192.168.1.10"}, "192.168.1.20")
 	cfg := &Config{Workers: []Worker{routeWorker}}
@@ -238,8 +262,95 @@ func TestLogTransitionRouteSwitch(t *testing.T) {
 	}
 }
 
+// usbWorker has a USB-C cable found now (self-assigned addresses) and the
+// local network.
+var usbWorker = Worker{
+	Name: "air", Addr: "192.168.1.20", LocalAddr: "192.168.1.10", Kind: RouteLAN,
+	AutoCable: true, Host: "air.local",
+}.WithCable(&Route{Kind: RouteDirect, Addr: "169.254.9.2", LocalAddr: "169.254.9.1"})
+
+func TestCheckWorkerSelfAssignedCable(t *testing.T) {
+	both := []string{"169.254.9.1", "192.168.1.10"}
+
+	t.Run("cable answers", func(t *testing.T) {
+		dialled := fakeRoutes(t, both, "169.254.9.2", "192.168.1.20")
+		c := CheckWorker(t.Context(), usbWorker)
+		if !c.Usable || c.Worker.Addr != "169.254.9.2" || c.Worker.Kind != RouteDirect {
+			t.Fatalf("got %+v, want usable over the USB-C cable", c)
+		}
+		if len(c.Routes) != 2 || !c.Routes[0].SelfAssigned() || !c.Routes[0].Used || len(dialled()) != 1 {
+			t.Fatalf("routes %+v dialled %v", c.Routes, dialled())
+		}
+	})
+
+	t.Run("cable silent", func(t *testing.T) {
+		fakeRoutes(t, both, "192.168.1.20")
+		cableMu.Lock()
+		cableLookups[usbWorker.Host] = &cableLookup{route: &Route{Kind: RouteDirect, Addr: "169.254.9.2"}, at: time.Now()}
+		cableMu.Unlock()
+		t.Cleanup(func() { ForgetCable(usbWorker) })
+
+		c := CheckWorker(t.Context(), usbWorker)
+		if !c.Usable || c.Worker.Addr != "192.168.1.20" || c.Worker.Kind != RouteLAN {
+			t.Fatalf("got %+v, want usable over the LAN", c)
+		}
+		if !c.Routes[0].SelfAssigned() || c.Routes[0].Error == "" || c.Routes[0].Used {
+			t.Fatalf("routes %+v, want the USB-C cable listed with its error", c.Routes)
+		}
+		cableMu.Lock()
+		_, left := cableLookups[usbWorker.Host]
+		cableMu.Unlock()
+		if left {
+			t.Fatal("the lookup of the silent cable is still cached")
+		}
+		if note := fallbackNote(c); note != ", reached over the local network: it does not answer over the USB-C cable" {
+			t.Fatalf("note %q", note)
+		}
+	})
+
+	t.Run("nothing answers", func(t *testing.T) {
+		fakeRoutes(t, []string{"192.168.1.10"})
+		c := CheckWorker(t.Context(), usbWorker)
+		if c.Usable || !strings.Contains(c.Problem, "the USB-C cable to worker air is not connected") ||
+			strings.Contains(c.Problem, "Thunderbolt") {
+			t.Fatalf("problem %q", c.Problem)
+		}
+	})
+}
+
+// A model loaded over a USB-C cable that was plugged in again since holds an
+// endpoint no route has any more.
+func TestGoneSelfAssignedEndpoint(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cluster.json")
+	w := usbWorker.WithCable(nil)
+	if err := (&Config{Workers: []Worker{w}}).SaveFile(path); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OLLAMA_CLUSTER_CONFIG", path)
+	oldFind := findCable
+	t.Cleanup(func() { findCable = oldFind })
+	findCable = func(context.Context, Worker) (*Route, error) {
+		return &Route{Kind: RouteDirect, Addr: "169.254.7.7", LocalAddr: "169.254.7.1"}, nil
+	}
+	fakeRoutes(t, []string{"169.254.7.1", "192.168.1.10"}, "169.254.7.7", "192.168.1.20")
+
+	gone := "169.254.190.5:50052"
+	Released([]string{gone})
+	releasedMu.Lock()
+	delete(released, gone)
+	releasedMu.Unlock()
+
+	err := VerifyEndpoints(t.Context(), []string{gone})
+	if err == nil || !strings.Contains(err.Error(), "cable route "+gone+" is gone") {
+		t.Fatalf("err %v, want the cable route reported gone", err)
+	}
+}
+
 func TestValidateRoutes(t *testing.T) {
 	if err := routeWorker.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := usbWorker.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	bad := []func(w *Worker){
@@ -249,6 +360,10 @@ func TestValidateRoutes(t *testing.T) {
 		func(w *Worker) { w.LAN = &Route{Addr: "224.0.0.1"} },
 		func(w *Worker) { w.LAN = &Route{Addr: w.Addr} },
 		func(w *Worker) { w.LAN = &Route{Addr: "192.168.1.20", LocalAddr: "x; id"} },
+		func(w *Worker) { w.AutoCable = true },
+		func(w *Worker) { w.AutoCable, w.Host = true, "air local" },
+		func(w *Worker) { w.AutoCable, w.Host = true, "air..local" },
+		func(w *Worker) { w.AutoCable, w.Host = true, "$(id).local" },
 	}
 	for i, f := range bad {
 		w := routeWorker

@@ -2,7 +2,7 @@
 
 `ollama cluster` lets one Ollama use the GPU memory of a second machine. The second machine runs only a small worker: the ggml RPC server from the same llama.cpp build that Ollama ships. Ollama keeps one address, one model list and the same API. A model that fits on the first machine stays there; a larger one is split across both machines automatically.
 
-It was built and tested on two NVIDIA DGX Spark (ASUS Ascent GX10) connected with a 200 Gb/s direct cable (ConnectX-7, RDMA). It also runs on Macs with Apple Silicon (Metal, over a Thunderbolt or USB4 cable, the local network, or both), on Linux with CUDA, ROCm, Vulkan or the CPU only, and on mixed pairs: a Mac with a Linux worker, or back.
+It was built and tested on two NVIDIA DGX Spark (ASUS Ascent GX10) connected with a 200 Gb/s direct cable (ConnectX-7, RDMA). It also runs on Macs with Apple Silicon (Metal, over a Thunderbolt, USB4 or any other USB-C cable, the local network, or both), on Linux with CUDA, ROCm, Vulkan or the CPU only, and on mixed pairs: a Mac with a Linux worker, or back.
 
 The same commands also keep GGUF models from Hugging Face as plain repository copies in several locations ordered from the fastest disk, and register them in Ollama without a second copy.
 
@@ -18,7 +18,7 @@ The same commands also keep GGUF models from Hugging Face as plain repository co
 ## Requirements
 
 - Two machines running the same Ollama cluster build (the same llama.cpp RPC protocol). Their GPUs may differ: each side uses its own backend (CUDA, ROCm, Vulkan, Metal or the CPU), and the worker's devices appear to Ollama as RPC GPUs. Tested: two DGX Spark (driver 580, CUDA 13); two Apple Silicon Macs (M1 Max and M1, Metal).
-- A direct link between them with an IPv4 address on both ends in one subnet (e.g. 10.100.48.1/24 and 10.100.48.2/24): a network cable, or a Thunderbolt or USB4 cable between two Macs (there `add` sets the addresses itself, see [Two Macs and a USB-C cable](#two-macs-and-a-usb-c-cable)). Ports with RDMA are detected automatically. The ordinary local network is used only with `--allow-lan`, alone or as the second route next to the cable; without it a worker that is reachable only over the local network is refused: the RPC server has no authentication.
+- A direct link between them: a network cable with an IPv4 address on both ends in one subnet (e.g. 10.100.48.1/24 and 10.100.48.2/24), a Thunderbolt or USB4 cable between two Macs (there `add` sets the addresses itself), or any USB-C cable between two Macs (nothing to set up, the addresses are self-assigned); see [Two Macs and a USB-C cable](#two-macs-and-a-usb-c-cable). Ports with RDMA are detected automatically. The ordinary local network is used only with `--allow-lan`, alone or as the second route next to the cable; without it a worker that is reachable only over the local network is refused: the RPC server has no authentication.
 - SSH from the first machine to the second (`add` copies your key with `ssh-copy-id` when only a password works).
 - The worker runs in Docker when Ollama here runs in Docker and the second machine has Docker (the worker runs from the same image). Otherwise it runs natively from a copy of the build in `~/.ollama-cluster/worker`: as a systemd user service on Linux, as a LaunchAgent on macOS.
 
@@ -78,13 +78,14 @@ The script builds Ollama with `ggml-rpc-server` (Metal, with Apple RDMA compiled
 
 ### The link
 
-- Thunderbolt or USB4 cable between two Macs: `ollama cluster add` sets it up, see [Two Macs and a USB-C cable](#two-macs-and-a-usb-c-cable). `networksetup -listallhardwareports` lists the ports as "Thunderbolt 1", "Thunderbolt 2", ... (`en1`, `en2`, ...) and "Thunderbolt Bridge" (`bridge0`). TCP over Thunderbolt works with the address on either; RDMA needs the address on the port `enX` itself, with the Thunderbolt Bridge inactive. A self-assigned `169.254.x.x` address changes after a reboot, so it is not used.
+- Thunderbolt or USB4 cable between two Macs: `ollama cluster add` sets it up, see [Two Macs and a USB-C cable](#two-macs-and-a-usb-c-cable). `networksetup -listallhardwareports` lists the ports as "Thunderbolt 1", "Thunderbolt 2", ... (`en1`, `en2`, ...) and "Thunderbolt Bridge" (`bridge0`). TCP over Thunderbolt works with the address on either; RDMA needs the address on the port `enX` itself, with the Thunderbolt Bridge inactive. The self-assigned `169.254.x.x` address of the Thunderbolt Bridge is not used there: `add` gives the cable fixed addresses.
+- Any other USB-C cable between two Macs: macOS makes it a USB network link by itself, with a self-assigned `169.254.x.x` address on both ends, and Thunderbolt reports nothing for it. One Mac becomes the USB host and gets a new interface (e.g. `en19`) that `networksetup -listallhardwareports` does not list; on the other Mac one of the ports named "Ethernet Adapter (enN)" becomes active. `ifconfig -v` prints `type: USB Ethernet` for both. `ollama cluster add` uses this link as the cable, see [Two Macs and a USB-C cable](#two-macs-and-a-usb-c-cable).
 - RDMA over Thunderbolt needs macOS 26.2 or later and Thunderbolt 5 on both Macs, and `rdma_ctl enable` run once in Recovery on each. `ibv_devices` lists `rdma_enX`; `ibv_devinfo -d rdma_enX` must show `PORT_ACTIVE`. When both ends support it, the worker log shows `RDMA(Apple/UC) activated`; otherwise the connection stays on TCP. A Mac has at most 10 UC queue pairs. The "Ollama cluster" service that `add` creates sits on the Thunderbolt Bridge, so it gives TCP. For RDMA give the Thunderbolt port `enX` of each Mac a static address in one subnet yourself (System Settings > Network, or `networksetup -setmanual "Thunderbolt 1" 10.100.49.1 255.255.255.0`) and add the worker by that address; `add` then uses these addresses and creates no service.
 - Ethernet or Wi-Fi works with `--allow-lan`, only slower: as the only route when there is no cable, or as the fallback next to the cable.
 
 ### Two Macs and a USB-C cable
 
-The cable: Thunderbolt 3, 4 or 5, or USB4, between the USB-C ports of the two Macs. The charging cable that ships with a Mac is USB 2.0 and brings up no link: System Information > Thunderbolt/USB4 then shows "No device connected".
+The cable: any USB-C cable with data wires between the USB-C ports of two Apple silicon Macs. macOS makes it a network link by itself. A Thunderbolt 3, 4 or 5 or USB4 cable is faster and comes up as Thunderbolt Bridge. Any other USB-C cable comes up as a USB network link; the USB 2.0 charging cable that ships with a Mac gives 480 Mb/s.
 
 With the cable plugged in:
 
@@ -92,7 +93,11 @@ With the cable plugged in:
 ollama cluster add user@other-mac.local
 ```
 
-`add` creates a network service named "Ollama cluster" on the Thunderbolt Bridge of both Macs and gives it fixed addresses: 10.100.48.1 on this Mac and 10.100.48.2 on the other one, or the next free 10.100.x.0/24 when that subnet is taken. It needs no sudo. The system's own "Thunderbolt Bridge" service (DHCP, a self-assigned `169.254.x.x` address) stays as it is. `ollama cluster remove` deletes the service again on both Macs. The fixed address is on the interface only while a cable is connected.
+What `add` does depends on the cable:
+
+- Thunderbolt or USB4 cable: `add` creates a network service named "Ollama cluster" on the Thunderbolt Bridge of both Macs and gives it fixed addresses: 10.100.48.1 on this Mac and 10.100.48.2 on the other one, or the next free 10.100.x.0/24 when that subnet is taken. It needs no sudo. The system's own "Thunderbolt Bridge" service (DHCP, a self-assigned `169.254.x.x` address) stays as it is. `ollama cluster remove` deletes the service again on both Macs. The fixed address is on the interface only while a cable is connected.
+- Any other USB-C cable: there is nothing to set up and no network service is created. The addresses are self-assigned (`169.254.x.x`) and change when the cable is plugged in again or when the Macs swap USB roles, so they are not taken from the configuration: this Mac finds the worker on the cable by its Bonjour name (`other-mac.local`) each time, and the worker listens on the self-assigned addresses of its wired interfaces while they exist.
+- No cable: without `--allow-lan`, `add` stops and asks for the cable. With `--allow-lan` (below) both kinds of cable are prepared, and a cable plugged in later is used at the next model load.
 
 Cable plus Wi-Fi or Ethernet:
 
@@ -102,18 +107,29 @@ ollama cluster add user@other-mac.local --allow-lan
 
 This records both routes. Each model load takes the cable while it is plugged in and the local network while it is not. A loaded model stays on the route it started on; unload it (`ollama stop <model>`), or let it expire, to move it. The worker then listens on both addresses, so the RPC port, which has no authentication, is on the local network: use `--allow-lan` only on a network you trust, and add the firewall rule that `add` offers.
 
-Adding without the cable: with `--allow-lan`, `add` prepares the cable addresses too, and the cable is used from the first model load after it is plugged in. Without `--allow-lan`, `add` stops and asks for the cable.
+Adding without the cable: with `--allow-lan`, `add` prepares the cable too (the Thunderbolt addresses when both Macs have the port, and the search for a USB-C cable), and the cable is used from the first model load after it is plugged in. Without `--allow-lan`, `add` stops and asks for the cable.
+
+What the cable changes for speed. Generation pays the network delay on every token, and the cable removes it: between an M1 Max MacBook Pro and an M3 MacBook Pro, ping over a USB 2.0 charging cable took 0.67 ms on average (0.90 ms at most), against 26.9 ms on average (208 ms at most) over Wi-Fi. Loading a model onto the worker is limited by the cable: USB 2.0 is 480 Mb/s, so that is fine for generation and slow for loading; a Thunderbolt 3/4/5 or USB4 cable loads faster. Generation speed over the USB-C cable has not been measured yet.
 
 `ollama cluster doctor` shows every route of the worker:
 
 - `cable 10.100.48.2, in use`: the cable is connected and models load over it;
+- `cable 169.254.190.5 (USB-C, self-assigned address), in use`: the worker was found on the USB-C cable at this address and models load over it;
 - `cable not connected, models go over the local network`: plug the cable in, the next model load takes it;
 - `cable 10.100.48.2, connected, worker does not answer`: this Mac has its cable address but the worker does not answer there; models go over the local network meanwhile, and `ollama cluster add` run again sets the worker up for the cable;
 - `local network 192.168.1.20, fallback`: the cable is in use and the local network is there for when it is not.
 
 A worker with only the cable route is not used while the cable is unplugged; models then load on this Mac.
 
-The same by hand, for those who prefer it. On this Mac:
+Limits of the USB-C cable with self-assigned addresses:
+
+- It needs Bonjour: the `.local` name of the worker must resolve on the main Mac.
+- Wi-Fi with a self-assigned address is never treated as a cable; only wired interfaces count.
+- The firewall rule on such a worker admits the whole range 169.254.0.0/16, because the address of the main Mac on the cable is not known in advance.
+- Which Mac becomes the USB host is decided when the cable is plugged in, and both ends get a self-assigned address either way. Tested so far with the main Mac as the USB host.
+- Some Thunderbolt-only active cables carry no USB data; they work only between Thunderbolt ports.
+
+The Thunderbolt setup by hand, for those who prefer it. On this Mac:
 
 ```sh
 networksetup -createnetworkservice "Ollama cluster" "Thunderbolt Bridge"
@@ -177,6 +193,8 @@ Every placement produced the same text as the single machine. The drop is the ne
 
 The switch between routes was checked with the Linux worker on two addresses, the first one standing in for the cable: with both up the model loads over the first; after the first address is taken away the next load goes over the second, and back again once it returns. A model that was loaded over the address that went away is given up by the worker after about 8 seconds, which frees its memory there. Every load produced the same text.
 
+The USB-C cable route was run end to end on Linux, with the main Ollama and the worker in two network namespaces joined by a link with self-assigned addresses and the name of the worker in `/etc/hosts`: the worker is found by name and the model splits over the link; after both ends get other addresses under a loaded model, the runner is stopped and the next request loads the model over the new addresses; with the link down the model loads on the main machine, and with the local network as the second route it loads over that; with the link up again the next load is back on it, without any command. Every load produced the same text as one machine. Between two Macs these parts were run: the main Mac finds the other Mac by name on a USB 2.0 charging cable in 11 ms, and `add --allow-lan`, `doctor` and `remove` with the cable unplugged. Generation over a USB-C cable between two Macs has not been run yet.
+
 ## Mixed pairs and other Linux machines
 
 The worker must run the same build as the head, built for its own OS and architecture. When both machines have the same OS and architecture, `add` copies this machine's build (or the cluster image). Otherwise build the worker's package and pass it with `--package` (a directory or a `.tgz` with `bin/ollama` and `lib/ollama`):
@@ -218,8 +236,9 @@ The configuration lives in `cluster.json` next to the models (`OLLAMA_MODELS`, o
 | `link` | what the main route is: `rdma` (a cable with RDMA), `direct` (a cable, TCP) or `lan` (the local network) |
 | `lan` | the local network as a second route next to a cable, as `{"addr": ..., "local_addr": ...}`; present only after `add --allow-lan` |
 | `cable_service` | `true` when `add` created the "Ollama cluster" network service on the worker, so `remove` deletes it; the same field at the top level says so for this machine |
+| `auto_cable`, `host` | set by `add` between two Macs: `auto_cable` says that a USB-C cable with self-assigned addresses is looked for at every model load, `host` is the Bonjour name of the worker (e.g. `air.local`) it is found by. A self-assigned `addr`/`local_addr` is then only the pair `add` saw; the pair found now replaces it |
 
-The worker process gets one `--addr` per route, best first: `ollama cluster worker --addr 10.100.48.2 --addr 192.168.1.20 --port 50052 --status-port 50053`. `add` writes this command into the container, the systemd unit or the LaunchAgent, and `upgrade` writes it again.
+The worker process gets one `--addr` per route, best first: `ollama cluster worker --addr 10.100.48.2 --addr 192.168.1.20 --port 50052 --status-port 50053`. With `--auto-cable` it also serves on the self-assigned addresses of its wired interfaces while they exist; self-assigned addresses are then not passed as `--addr`, and `--addr` may be absent. `add` writes this command into the container, the systemd unit or the LaunchAgent, and `upgrade` writes it again.
 
 ## Where models go
 
@@ -381,10 +400,10 @@ Generation and load are the same as on 0.40.3 within the noise, so the merge did
 ## Known limits
 
 - The RPC server has no authentication: keep the worker on a direct cable and add the firewall rule. With `--allow-lan` the RPC port is open on the local network too, limited to this machine only by the firewall rule.
-- A loaded model stays on the route it started on: unplugging the cable under a model loaded over it is the same as the worker stopping (next item). The worker gives that model up after a few seconds and frees its memory; the model's next load takes the local network when the worker was added with `--allow-lan`.
+- A loaded model stays on the route it started on. Unplugging the cable under a model loaded over it, or plugging a USB-C cable in again so that it gets other addresses, closes nothing on the connection. After 6 seconds without the route both sides give the model up: the worker stops its RPC server and frees the memory, and this machine stops the runner of the model, so a request in flight fails instead of waiting until TCP gives up. The next request loads the model again: over the cable when it is back, over the local network when the worker was added with `--allow-lan`, else on this machine. A link that comes back within the 6 seconds is left alone.
 - A model placed on the worker only (policy `worker-first` or the rule `worker`) does not fall back to this machine when the worker cannot take it at start; the request fails and the next one is placed again. A split model falls back to this machine as before.
 - When the worker stops while a split model is loaded, the request in flight fails once; the next request loads the model on this machine.
-- Loading over RPC is slower than from a local disk (the weights travel over the link at about 0.5 GB/s).
+- Loading over RPC is slower than from a local disk (the weights travel over the link at about 0.5 GB/s, and no faster than the cable: a USB 2.0 cable between two Macs is 480 Mb/s).
 - One worker holds one split model at a time.
 - Models are split by layers unless tensor parallelism is on for them ([Tensor parallelism](#tensor-parallelism)). `--split-mode row` does not work with RPC devices.
 - With tensor parallelism the worker listens for the RPC server of this machine on its RPC port + 1000 on all addresses while the model loads; the firewall rule of `ollama cluster add` covers these ports together with the RPC ports of all slots and the status port. A rule from an earlier version covers only the first RPC port and the status port; `ollama cluster upgrade` replaces it (asking for sudo on the worker when needed), and `ollama cluster doctor` reports it as outdated and prints the command that replaces it. Loading takes a little longer than split by layers (DeepSeek-V4-Flash 156 GB: 3 min 44 s against 3 min 30 s).

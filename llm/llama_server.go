@@ -511,6 +511,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 	}
 	registerTensorPeer(cmd.Process.Pid, peer)
 	registerWorkerSlots(cmd.Process.Pid, slots)
+	watchWorkerRoutes(cmd.Process.Pid, slots, func() { _ = cmd.Process.Kill() })
 
 	if err = AddRunnerToJob(cmd.Process.Pid); err != nil {
 		_ = cmd.Process.Kill()

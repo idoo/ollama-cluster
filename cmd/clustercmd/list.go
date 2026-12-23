@@ -475,7 +475,7 @@ func placement(st *cluster.StatusResponse, l cluster.LoadedModel) string {
 		for _, c := range st.Workers {
 			// A loaded model stays on the route it started on, which need
 			// not be the route the check went over just now.
-			conf := configuredWorker(&st.Config, c.Worker)
+			conf := checkedWorker(&st.Config, c)
 			for _, rt := range conf.Routes() {
 				if strings.Contains(d.Name, conf.Via(rt).Endpoint()) {
 					name = conf.Label() + slotSuffix(conf, l.WorkerSlots)

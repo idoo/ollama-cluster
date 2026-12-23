@@ -62,6 +62,32 @@ func joinPorts(ports []int, sep string) string {
 	return strings.Join(s, sep)
 }
 
+// fwSources are the sources the firewall admits to the worker ports: the
+// fixed addresses of this machine on its routes and, for a worker that takes
+// a USB-C cable, the whole self-assigned range. The address of this machine
+// on such a cable changes when the cable is plugged in again, and that
+// range is never routed, so a source in it is on a cable plugged straight
+// into the worker.
+func fwSources(w cluster.Worker) []string {
+	heads := w.HeadAddrs()
+	if !w.AutoCable || slices.Contains(heads, cluster.SelfAssignedNet) {
+		return heads
+	}
+	return append(slices.Clone(heads), cluster.SelfAssignedNet)
+}
+
+// fwSourcesText names the sources of fwSources for messages.
+func fwSourcesText(w cluster.Worker) string {
+	srcs := fwSources(w)
+	for i, a := range srcs {
+		if a == cluster.SelfAssignedNet {
+			srcs = slices.Clone(srcs)
+			srcs[i] = a + " (cable with self-assigned addresses)"
+		}
+	}
+	return strings.Join(srcs, " and ")
+}
+
 // firewallJump sends connections to the worker ports through the chain that
 // admits only this machine. A negated source (! -s) takes one address and a
 // worker has up to two routes, so the sources are rules of a chain instead.
@@ -116,7 +142,7 @@ func iptablesDropOld(w cluster.Worker) string {
 func iptablesAddCommand(w cluster.Worker, sudo string) string {
 	var b strings.Builder
 	b.WriteString("iptables -N " + iptablesChain + " 2>/dev/null; iptables -F " + iptablesChain)
-	for _, a := range w.HeadAddrs() {
+	for _, a := range fwSources(w) {
 		b.WriteString(" && iptables -A " + iptablesChain + " -s " + shellQuote(a) + " -j RETURN")
 	}
 	b.WriteString(" && iptables -A " + iptablesChain + " -j DROP")
@@ -138,7 +164,7 @@ func iptablesRemoveCommand(w cluster.Worker, sudo string) string {
 // holds addresses of one family, so each family has its own rule.
 func nftRuleset(w cluster.Worker) string {
 	var v4, v6 []string
-	for _, a := range w.HeadAddrs() {
+	for _, a := range fwSources(w) {
 		if strings.Contains(a, ":") {
 			v6 = append(v6, a)
 		} else {
@@ -163,7 +189,7 @@ func nftRuleset(w cluster.Worker) string {
 // together block every source.
 func pfRules(w cluster.Worker) []string {
 	return []string{
-		fmt.Sprintf("table <%s> const { %s }", pfTable, strings.Join(w.HeadAddrs(), ", ")),
+		fmt.Sprintf("table <%s> const { %s }", pfTable, strings.Join(fwSources(w), ", ")),
 		fmt.Sprintf("block drop in quick on ! lo0 proto tcp from ! <%s> to any port { %s }", pfTable, joinPorts(workerPorts(w), ", ")),
 	}
 }
@@ -240,7 +266,7 @@ func parseFirewallProbe(w cluster.Worker, out string) (tool, state string) {
 	case strings.Contains(out, "password") || strings.Contains(out, "sudo:"):
 		return tool, fwUnknown
 	}
-	heads := w.HeadAddrs()
+	heads := fwSources(w)
 	switch tool {
 	case toolIptables:
 		admitted, exact := chainSources(out)
@@ -354,8 +380,12 @@ func pfSources(out string) []string {
 		case strings.HasPrefix(l, "table="):
 			inTable = false
 		case inTable:
+			// a table entry is an address or, for the self-assigned
+			// range, a network
 			if _, err := netip.ParseAddr(hostAddr(l)); err == nil {
 				table = append(table, hostAddr(l))
+			} else if _, err := netip.ParsePrefix(l); err == nil {
+				table = append(table, l)
 			}
 		}
 		if _, src, ok := strings.Cut(l, "from ! "); ok {
@@ -404,28 +434,32 @@ func firewallFixCommand(w cluster.Worker) string {
 }
 
 // listenAddrs names the addresses the worker listens on, each by the kind
-// of its route, for messages.
+// of its route, for messages. With AutoCable the self-assigned ones are not
+// named: the next plug gives others.
 func listenAddrs(w cluster.Worker) string {
 	var parts []string
-	for _, r := range w.Routes() {
-		switch r.Kind {
-		case cluster.RouteRDMA, cluster.RouteDirect:
+	for _, r := range w.WithCable(nil).Routes() {
+		switch {
+		case w.AutoCable && r.SelfAssigned():
+		case r.Kind == cluster.RouteRDMA || r.Kind == cluster.RouteDirect:
 			parts = append(parts, "the cable address "+r.Addr)
-		case cluster.RouteLAN:
+		case r.Kind == cluster.RouteLAN:
 			parts = append(parts, "the local network address "+r.Addr)
 		default:
 			parts = append(parts, "the address "+r.Addr)
 		}
 	}
+	if w.AutoCable {
+		parts = append(parts, "a cable with self-assigned addresses")
+	}
 	return strings.Join(parts, " and ")
 }
 
 func ensureFirewall(ctx context.Context, rm remote, w cluster.Worker) {
-	heads := w.HeadAddrs()
-	if len(heads) == 0 {
+	if len(fwSources(w)) == 0 {
 		return
 	}
-	admitted := strings.Join(heads, " and ")
+	admitted := fwSourcesText(w)
 	tool, state := firewallProbe(ctx, rm, w)
 	switch state {
 	case fwPresent:
@@ -464,7 +498,7 @@ func ensureFirewall(ctx context.Context, rm remote, w cluster.Worker) {
 // current shape and in the ones of older versions, asking for the sudo
 // password there when needed.
 func removeFirewall(ctx context.Context, rm remote, w cluster.Worker) {
-	if len(w.HeadAddrs()) == 0 {
+	if len(fwSources(w)) == 0 {
 		return
 	}
 	tool, state := firewallProbe(ctx, rm, w)

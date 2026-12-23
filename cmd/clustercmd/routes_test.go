@@ -1,6 +1,9 @@
 package clustercmd
 
 import (
+	"context"
+	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -12,6 +15,225 @@ func cableWorker() cluster.Worker {
 		Name: "air", SSH: "ivan@air", OS: "darwin",
 		Addr: "10.100.48.2", LocalAddr: "10.100.48.1", Kind: cluster.RouteDirect,
 		LAN: &cluster.Route{Kind: cluster.RouteLAN, Addr: "192.168.1.14", LocalAddr: "192.168.1.10"},
+	}
+}
+
+// autoCableWorker is a Mac worker with a prepared Thunderbolt cable, the
+// local network and the USB-C cable found now.
+func autoCableWorker() cluster.Worker {
+	w := cluster.Worker{
+		Name: "air", SSH: "ivan@air", OS: "darwin", AutoCable: true, Host: "air.local",
+		Addr: "10.100.48.2", LocalAddr: "10.100.48.1", Kind: cluster.RouteDirect,
+		LAN: &cluster.Route{Kind: cluster.RouteLAN, Addr: "192.168.1.20", LocalAddr: "192.168.1.10"},
+	}
+	return w.WithCable(&cluster.Route{Kind: cluster.RouteDirect, Addr: "169.254.190.5", LocalAddr: "169.254.253.154"})
+}
+
+// routeIndex is the index of the route of conf with the address addr.
+func routeIndex(t *testing.T, conf cluster.Worker, addr string) int {
+	t.Helper()
+	for i, rt := range conf.Routes() {
+		if rt.Addr == addr {
+			return i
+		}
+	}
+	t.Fatalf("no route %s in %+v", addr, conf.Routes())
+	return -1
+}
+
+func TestRouteRowsAutoCable(t *testing.T) {
+	conf := autoCableWorker()
+	if n := len(conf.Routes()); n != 3 {
+		t.Fatalf("got %d routes %+v, want 3", n, conf.Routes())
+	}
+	usb := routeIndex(t, conf, "169.254.190.5")
+	fixed := routeIndex(t, conf, "10.100.48.2")
+	lan := routeIndex(t, conf, "192.168.1.20")
+	up := func(idx ...int) []bool {
+		b := make([]bool, 3)
+		for _, i := range idx {
+			b[i] = true
+		}
+		return b
+	}
+	// the configuration the server sends does not carry the found cable
+	stored := conf.WithCable(nil)
+	unplugged := stored.Via(stored.Routes()[0])
+	unplugged.LAN = stored.LAN
+
+	tests := []struct {
+		name  string
+		conf  cluster.Worker
+		check cluster.WorkerCheck
+		want  []routeRow
+	}{
+		{
+			name:  "USB-C cable in use, prepared cable down",
+			conf:  stored,
+			check: check(conf, usb, up(usb, lan), nil, []string{"169.254.190.5", "192.168.1.20"}),
+			want: []routeRow{
+				{Level: "ok", Value: "cable 169.254.190.5 (USB-C, self-assigned address), in use"},
+				{Level: "info", Value: "local network 192.168.1.20, fallback"},
+			},
+		},
+		{
+			name:  "no cable up",
+			conf:  stored,
+			check: check(conf, lan, up(lan), nil, []string{"192.168.1.20"}),
+			want: []routeRow{
+				{Level: "info", Value: "cable not connected, models go over the local network (slower loading)", Fix: "plug a USB-C cable between the Macs (any cable with data wires works; Thunderbolt 3/4/5 or USB4 loads models faster)"},
+				{Level: "ok", Value: "local network 192.168.1.20, in use"},
+			},
+		},
+		{
+			name:  "two cables, the used one first",
+			conf:  stored,
+			check: check(conf, usb, up(usb, fixed, lan), nil, []string{"169.254.190.5", "10.100.48.2", "192.168.1.20"}),
+			want: []routeRow{
+				{Level: "ok", Value: "cable 169.254.190.5 (USB-C, self-assigned address), in use"},
+				{
+					Level: "warn", Value: "cable 10.100.48.2, connected, worker does not answer",
+					Why: "The cable is connected, but the worker does not answer on 10.100.48.2.",
+					Fix: "ollama cluster add ivan@air (runs the setup again)",
+				},
+				{Level: "info", Value: "local network 192.168.1.20, fallback"},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := routeRows(tt.conf, tt.check, false)
+			if len(got) != len(tt.want) {
+				t.Fatalf("got %d rows %+v, want %+v", len(got), got, tt.want)
+			}
+			for i := range got {
+				if got[i] != tt.want[i] {
+					t.Errorf("row %d:\n got %+v\nwant %+v", i, got[i], tt.want[i])
+				}
+			}
+		})
+	}
+
+	if c := check(conf, lan, up(lan), nil, nil); !cableIdle(stored, c) {
+		t.Error("cableIdle: no cable up, want true")
+	}
+	if c := check(conf, usb, up(usb, lan), nil, nil); cableIdle(stored, c) {
+		t.Error("cableIdle: USB-C cable in use, want false")
+	}
+	if got := routeInUse(stored, conf.Via(conf.Routes()[usb])); got != "cable (USB-C)" {
+		t.Errorf("USB-C cable in use: %q", got)
+	}
+}
+
+// A worker whose only route is the USB-C cable, unplugged: the address in
+// the configuration is the one 'add' saw and the next plug gives another,
+// so the row must not show it as the address of the cable.
+func TestRouteRowsUnpluggedUSBOnly(t *testing.T) {
+	conf := cluster.Worker{
+		Name: "air", SSH: "ivan@air", OS: "darwin", AutoCable: true, Host: "air.local",
+		Addr: "169.254.190.5", LocalAddr: "169.254.253.154", Kind: cluster.RouteDirect,
+	}
+	c := cluster.WorkerCheck{Worker: conf, Problem: "the USB-C cable to worker air is not connected", Routes: []cluster.RouteState{{Route: conf.Routes()[0]}}}
+	got := routeRows(conf, c, false)
+	if len(got) != 1 || got[0].Value != "USB-C cable not connected" || got[0].Fix == "" {
+		t.Fatalf("rows = %+v", got)
+	}
+}
+
+func TestCableHint(t *testing.T) {
+	if got, want := cableHint(cableWorker(), cluster.RouteDirect), "plug a Thunderbolt 3/4/5 or USB4 cable, or a network cable, between the machines"; got != want {
+		t.Errorf("fixed cable: %q", got)
+	}
+	linux := cluster.Worker{OS: "linux"}
+	if got, want := cableHint(linux, cluster.RouteRDMA), "connect the direct cable between the machines"; got != want {
+		t.Errorf("RDMA: %q", got)
+	}
+	for _, w := range []cluster.Worker{cableWorker(), autoCableWorker(), linux} {
+		for _, kind := range []string{cluster.RouteDirect, cluster.RouteRDMA} {
+			if got := cableHint(w, kind); strings.Contains(got, "no network") {
+				t.Errorf("hint says a cable carries no network: %q", got)
+			}
+		}
+	}
+}
+
+func TestStrayCableRow(t *testing.T) {
+	got := strayCableRow(autoCableWorker(), []string{"169.254.253.154"}, errors.New("air.local has no self-assigned address"))
+	want := routeRow{
+		Level: "warn",
+		Value: "a cable is plugged in here (169.254.253.154), but air.local does not answer on it",
+		Why:   "This machine has a self-assigned address on a cable, but the worker was not found there: air.local has no self-assigned address.",
+		Fix:   "check that the cable goes to air.local; a worker added before this version needs: ollama cluster add ivan@air",
+	}
+	if got != want {
+		t.Errorf("got %+v\nwant %+v", got, want)
+	}
+}
+
+func TestUSBMacLinkSpeed(t *testing.T) {
+	const hub = `USB:
+
+    USB 3.1 Bus:
+
+      Host Controller Driver: AppleT8112USBXHCI
+
+        USB3.0 Hub:
+
+          Product ID: 0x0813
+          Link Speed: 5 Gb/s
+`
+	mac := func(speed string) string {
+		return hub + `
+        Mac:
+
+          Product ID: 0x1905
+          Vendor ID: 0x05ac (Apple Inc.)
+          Link Speed: ` + speed + `
+          Manufacturer: Apple Inc.
+
+        Keyboard:
+
+          Link Speed: 12 Mb/s
+`
+	}
+	tests := []struct {
+		name, out, want string
+	}{
+		{"USB 2.0 cable", mac("480 Mb/s"), "480 Mb/s"},
+		{"USB 3 cable", mac("10 Gb/s"), "10 Gb/s"},
+		{"this Mac is the USB device", hub, ""},
+		{"block without a speed", hub + "\n        Mac:\n\n          Product ID: 0x1905\n\n        Keyboard:\n\n          Link Speed: 12 Mb/s\n", ""},
+		{"empty", "", ""},
+	}
+	for _, tt := range tests {
+		if got := usbMacLinkSpeed(tt.out); got != tt.want {
+			t.Errorf("%s: got %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestUSBCableNoteNeedsTheSpeed(t *testing.T) {
+	old := usbHostData
+	t.Cleanup(func() { usbHostData = old })
+	usbHostData = func(context.Context) (string, error) { return "", errors.New("no system_profiler") }
+	if got := usbCableNote(context.Background()); got != "" {
+		t.Errorf("failed command: %q", got)
+	}
+}
+
+func TestCheckedWorkerCarriesFoundCable(t *testing.T) {
+	conf := autoCableWorker()
+	stored := conf.WithCable(nil)
+	cfg := &cluster.Config{Workers: []cluster.Worker{stored}}
+	usb := routeIndex(t, conf, "169.254.190.5")
+	c := check(conf, usb, []bool{false, true, true}, nil, nil)
+	if got := checkedWorker(cfg, c).Addrs(); !slices.Contains(got, "169.254.190.5") {
+		t.Errorf("found cable missing: %v", got)
+	}
+	plain := cableWorker()
+	c = check(plain, 0, []bool{true, true}, nil, nil)
+	if got := checkedWorker(&cluster.Config{Workers: []cluster.Worker{plain}}, c).Addrs(); len(got) != 2 {
+		t.Errorf("worker without AutoCable: %v", got)
 	}
 }
 
@@ -133,12 +355,5 @@ func TestRouteInUse(t *testing.T) {
 	old := cluster.Worker{Name: "old", Addr: "192.168.1.20"}
 	if got := routeInUse(old, old); got != "" {
 		t.Errorf("old worker: %q", got)
-	}
-}
-
-func TestRouteAddrsNeverCallsLANACable(t *testing.T) {
-	got := routeAddrs(cableWorker())
-	if !strings.Contains(got, "the cable address 10.100.48.2") || !strings.Contains(got, "the local network address 192.168.1.14") {
-		t.Errorf("routeAddrs = %q", got)
 	}
 }

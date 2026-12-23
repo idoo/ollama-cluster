@@ -37,7 +37,14 @@ import (
 type Options struct {
 	// Addrs are the addresses to listen on, one per route to the main
 	// Ollama, best first: the cable before the local network.
-	Addrs      []string
+	Addrs []string
+
+	// AutoCable also serves on the self-assigned addresses of this machine
+	// (cluster.SelfAssignedAddrs) while they are there: a USB-C cable to the
+	// main Mac, whose addresses change when it is plugged in again. With it
+	// Addrs may be empty.
+	AutoCable bool
+
 	RPCPort    int
 	StatusPort int
 
@@ -76,6 +83,12 @@ type Worker struct {
 	localAddrs func() []string
 	devices    func(ctx context.Context) ([]cluster.RemoteDevice, error)
 	now        func() time.Time
+
+	// selfAssigned lists the self-assigned addresses of this machine now,
+	// asked at every poll with AutoCable: they change when the cable is
+	// plugged in again. listen opens a status listener. Tests replace them.
+	selfAssigned func() []string
+	listen       func(network, address string) (net.Listener, error)
 
 	// poll is how often the worker looks for addresses that came or went
 	// with a cable or a network; goneGrace is how long the address of a slot
@@ -148,19 +161,21 @@ func newWorker(opts Options) *Worker {
 		},
 		now:       time.Now,
 		poll:      2 * time.Second,
-		goneGrace: routeGoneGrace,
+		goneGrace: cluster.RouteGoneGrace,
 	}
 	if runtime.GOOS != "linux" {
 		w.sockets = w.outputSockets
 	}
 	w.run = w.runServer
+	w.selfAssigned = cluster.SelfAssignedAddrs
+	w.listen = net.Listen
 	w.slots = []*slot{{index: 0, port: opts.RPCPort}}
 	return w
 }
 
 // Run starts the RPC server and the status server and blocks until ctx ends.
 func Run(ctx context.Context, opts Options) error {
-	if len(opts.Addrs) == 0 {
+	if len(opts.Addrs) == 0 && !opts.AutoCable {
 		return errors.New("worker address is required (the address of this machine on a route to the main Ollama)")
 	}
 	for _, a := range opts.Addrs {
@@ -186,8 +201,7 @@ func Run(ctx context.Context, opts Options) error {
 
 	srv := &http.Server{Handler: w.handler(), ReadHeaderTimeout: 5 * time.Second}
 	listeners := map[string]net.Listener{}
-	present := w.presentAddrs()
-	if err := w.syncListeners(srv, listeners, present); err != nil {
+	if err := w.syncListeners(srv, listeners, w.usableAddrs()); err != nil {
 		for _, ln := range listeners {
 			_ = ln.Close()
 		}
@@ -199,71 +213,123 @@ func Run(ctx context.Context, opts Options) error {
 	}()
 
 	slog.Info("cluster worker starting", "version", version.Version, "llama_cpp", cluster.LlamaCppVersion,
-		"addrs", strings.Join(w.opts.Addrs, ","), "rpc_port", w.opts.RPCPort, "status_port", w.opts.StatusPort,
+		"addrs", strings.Join(w.opts.Addrs, ","), "auto_cable", w.opts.AutoCable, "rpc_port", w.opts.RPCPort, "status_port", w.opts.StatusPort,
 		"max_slots", w.opts.MaxSlots, "slot_idle", w.opts.SlotIdle)
 	go w.listenLoop(ctx, srv, listeners)
 	go w.reapLoop(ctx)
 	return w.supervise(ctx)
 }
 
-// presentAddrs reports which addresses of Addrs are on an interface of this
-// machine that has a link now: a cable address only while the cable is
-// plugged.
-func (w *Worker) presentAddrs() map[string]bool {
+// selfAssignedNet is the only network an address that is not in Addrs may be
+// in: the worker never listens anywhere else.
+var _, selfAssignedNet, _ = net.ParseCIDR(cluster.SelfAssignedNet)
+
+// cableAddrs are the self-assigned addresses this machine has now, sorted;
+// none without AutoCable. An address that is also in Addrs is left to Addrs.
+func (w *Worker) cableAddrs() []string {
+	if !w.opts.AutoCable {
+		return nil
+	}
+	var addrs []string
+	for _, a := range w.selfAssigned() {
+		ip := net.ParseIP(a).To4()
+		if ip == nil || !selfAssignedNet.Contains(ip) {
+			continue
+		}
+		a = ip.String()
+		fixed := slices.ContainsFunc(w.opts.Addrs, func(f string) bool { return ip.Equal(net.ParseIP(f)) })
+		if !fixed && !slices.Contains(addrs, a) {
+			addrs = append(addrs, a)
+		}
+	}
+	slices.Sort(addrs)
+	return addrs
+}
+
+// usableAddrs are the addresses the worker may serve on now, best first:
+// those of Addrs that are on an interface of this machine that has a link (a
+// cable address only while the cable is plugged), then, with AutoCable, the
+// self-assigned ones. Nothing listens on an address outside this list.
+func (w *Worker) usableAddrs() []string {
 	local := w.localAddrs()
-	present := map[string]bool{}
+	var use []string
 	for _, a := range w.opts.Addrs {
 		want := net.ParseIP(a)
 		for _, l := range local {
 			if want.Equal(net.ParseIP(l)) {
-				present[a] = true
+				use = append(use, a)
 				break
 			}
 		}
 	}
-	return present
+	return append(use, w.cableAddrs()...)
 }
 
-// bestAddr is the first address of Addrs that is present, or "".
-func (w *Worker) bestAddr(present map[string]bool) string {
-	for _, a := range w.opts.Addrs {
-		if present[a] {
-			return a
-		}
+// presentAddrs is usableAddrs as a set.
+func (w *Worker) presentAddrs() map[string]bool {
+	return addrSet(w.usableAddrs())
+}
+
+func addrSet(addrs []string) map[string]bool {
+	set := make(map[string]bool, len(addrs))
+	for _, a := range addrs {
+		set[a] = true
 	}
-	return ""
+	return set
 }
 
-// syncListeners keeps one status listener on every address of Addrs that is
-// present, closing those whose address went away, and records them in the
-// status. It returns the errors of listeners that could not be opened.
-func (w *Worker) syncListeners(srv *http.Server, listeners map[string]net.Listener, present map[string]bool) error {
+// bestAddr is the first of the usable addresses, or "".
+func bestAddr(use []string) string {
+	if len(use) == 0 {
+		return ""
+	}
+	return use[0]
+}
+
+// noRoute says why the first RPC server waits.
+func (w *Worker) noRoute() string {
+	switch {
+	case len(w.opts.Addrs) == 0:
+		return "no route is up: this machine has no self-assigned address on a wired interface (cable unplugged?)"
+	case w.opts.AutoCable:
+		return fmt.Sprintf("no route is up: none of %s is assigned to an interface of this machine and it has no self-assigned address on a wired interface (cable unplugged?)", strings.Join(w.opts.Addrs, ", "))
+	}
+	return fmt.Sprintf("no route is up: none of %s is assigned to an interface of this machine (cable unplugged?)", strings.Join(w.opts.Addrs, ", "))
+}
+
+// syncListeners keeps one status listener on every usable address, closing
+// those whose address went away (a self-assigned one does not come back: the
+// next plug gives another), and records them in the status. It returns the
+// errors of listeners that could not be opened.
+func (w *Worker) syncListeners(srv *http.Server, listeners map[string]net.Listener, use []string) error {
 	var errs []error
-	for _, a := range w.opts.Addrs {
-		ln, open := listeners[a]
-		switch {
-		case present[a] && !open:
-			ln, err := net.Listen("tcp", net.JoinHostPort(a, strconv.Itoa(w.opts.StatusPort)))
-			if err != nil {
-				errs = append(errs, err)
-				continue
+	for _, a := range use {
+		if listeners[a] != nil {
+			continue
+		}
+		ln, err := w.listen("tcp", net.JoinHostPort(a, strconv.Itoa(w.opts.StatusPort)))
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		listeners[a] = ln
+		slog.Info("status server listening", "addr", ln.Addr().String())
+		go func() {
+			// closing the listener of an address that went away ends Serve too
+			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+				slog.Error("status server stopped", "addr", a, "error", err)
 			}
-			listeners[a] = ln
-			slog.Info("status server listening", "addr", ln.Addr().String())
-			go func() {
-				// closing the listener of an address that went away ends Serve too
-				if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
-					slog.Error("status server stopped", "addr", a, "error", err)
-				}
-			}()
-		case !present[a] && open:
+		}()
+	}
+	for a, ln := range listeners {
+		if !slices.Contains(use, a) {
 			_ = ln.Close()
 			delete(listeners, a)
 			slog.Info("route address went away, status server no longer listens there", "addr", a)
 		}
 	}
 	addrs := make([]string, 0, len(listeners))
-	for _, a := range w.opts.Addrs {
+	for _, a := range use {
 		if listeners[a] != nil {
 			addrs = append(addrs, a)
 		}
@@ -290,21 +356,17 @@ func (w *Worker) listenLoop(ctx context.Context, srv *http.Server, listeners map
 			return
 		case <-t.C:
 		}
-		present := w.presentAddrs()
-		switch err := w.syncListeners(srv, listeners, present); {
+		use := w.usableAddrs()
+		switch err := w.syncListeners(srv, listeners, use); {
 		case err == nil:
 			lastErr = ""
 		case err.Error() != lastErr:
 			lastErr = err.Error()
 			slog.Warn("status server cannot listen", "error", err)
 		}
-		w.rehome(present)
+		w.rehome(addrSet(use))
 	}
 }
-
-// routeGoneGrace is how long the address of a slot may be missing before the
-// worker gives up the model on it: a link that renegotiates is back sooner.
-const routeGoneGrace = 6 * time.Second
 
 // rehome gives up the models whose route is gone. A slot whose address has
 // been missing for the grace lost the connection to its llama-server for
@@ -359,17 +421,17 @@ func (w *Worker) supervise(ctx context.Context) error {
 	var report chan error
 	moved := false
 	for {
-		present := w.presentAddrs()
+		use := w.usableAddrs()
 		w.mu.Lock()
 		switch {
 		case s.moved != nil:
 			// an acquire set the address and waits for the process
 			report, s.moved = s.moved, nil
 		default:
-			s.addr = w.bestAddr(present)
+			s.addr = bestAddr(use)
 		}
 		if s.addr == "" {
-			w.status.LastError = fmt.Sprintf("no route is up: none of %s is assigned to an interface of this machine (cable unplugged?)", strings.Join(w.opts.Addrs, ", "))
+			w.status.LastError = w.noRoute()
 			w.mu.Unlock()
 			select {
 			case <-ctx.Done():
@@ -733,14 +795,25 @@ func (w *Worker) requestAddr(r *http.Request) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		for _, a := range w.opts.Addrs {
-			if ip.Equal(net.ParseIP(a)) {
-				return a, nil
-			}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return "", fmt.Errorf("the request came in on %s, which is not an IP address", host)
+	}
+	for _, a := range w.opts.Addrs {
+		if ip.Equal(net.ParseIP(a)) {
+			return a, nil
 		}
 	}
-	return "", fmt.Errorf("the request came in on %s, which is not a route address of this worker (%s)", host, strings.Join(w.opts.Addrs, ", "))
+	// a self-assigned address counts only while this machine has it
+	cable := w.cableAddrs()
+	if slices.Contains(cable, ip.String()) {
+		return ip.String(), nil
+	}
+	routes := strings.Join(append(slices.Clone(w.opts.Addrs), cable...), ", ")
+	if routes == "" {
+		routes = "it has no self-assigned address now"
+	}
+	return "", fmt.Errorf("the request came in on %s, which is not a route address of this worker (%s)", host, routes)
 }
 
 // endpoint is the RPC host:port of the slot, or "" while it has no address.

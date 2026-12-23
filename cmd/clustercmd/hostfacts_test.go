@@ -144,6 +144,38 @@ func TestRemoteInterfacesOldFormat(t *testing.T) {
 	}
 }
 
+func TestRemoteInterfacesPortKinds(t *testing.T) {
+	ifs := parseRemoteInterfaces("en0 192.168.1.14/24 - wifi\nen19 169.254.253.154/16 - usb\nen1 10.0.7.2/24 - thunderbolt\nbridge0 169.254.9.2/16 - bridge\nen9 192.168.1.15/24 - -\n")
+	if len(ifs) != 5 || ifs[0].Port != portWiFi || ifs[1].Port != portUSB || ifs[2].Port != portThunderbolt || ifs[3].Port != portBridge || ifs[4].Port != "" {
+		t.Fatalf("%+v", ifs)
+	}
+}
+
+func TestPortFromIfconfig(t *testing.T) {
+	usb := "en19: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tinet 169.254.253.154 netmask 0xffff0000 broadcast 169.254.255.255\n\ttype: USB Ethernet\n\tstatus: active\n"
+	if p := portFromIfconfig(usb); p != portUSB {
+		t.Fatalf("usb: %q", p)
+	}
+	if p := portFromIfconfig("en0: flags=8863<UP>\n\ttype: Wi-Fi\n"); p != portWiFi {
+		t.Fatalf("wifi: %q", p)
+	}
+	if p := portFromIfconfig("en1: flags=8863<UP>\n\ttype: IP over Thunderbolt\n"); p != "" {
+		t.Fatalf("thunderbolt: %q", p)
+	}
+}
+
+func TestWorkerFactsBonjour(t *testing.T) {
+	if f := parseWorkerFacts("bonjour=air\n--interfaces--\n"); f.BonjourName != "air.local" {
+		t.Fatalf("%q", f.BonjourName)
+	}
+	if f := parseWorkerFacts("bonjour=\n--interfaces--\n"); f.BonjourName != "" {
+		t.Fatalf("empty: %q", f.BonjourName)
+	}
+	if f := parseWorkerFacts(darwinFactsSample); f.BonjourName != "" {
+		t.Fatalf("absent: %q", f.BonjourName)
+	}
+}
+
 // Captured from `networksetup -listallhardwareports` on the M1 Max.
 const hardwarePortsSample = `
 Hardware Port: Ethernet Adapter (en4)
@@ -172,8 +204,15 @@ VLAN Configurations
 
 func TestParseHardwarePorts(t *testing.T) {
 	p := parseHardwarePorts(hardwarePortsSample)
-	if p["en1"] != portThunderbolt || p["en2"] != portThunderbolt || p["bridge0"] != portBridge || p["en0"] != "" || p["en4"] != "" {
+	if p["en1"] != portThunderbolt || p["en2"] != portThunderbolt || p["bridge0"] != portBridge || p["en0"] != portWiFi || p["en4"] != portUSB {
 		t.Fatalf("%v", p)
+	}
+	if _, ok := p["en19"]; ok {
+		t.Fatal("en19 is in no hardware port")
+	}
+	q := parseHardwarePorts("Hardware Port: USB 10/100/1000 LAN\nDevice: en7\n\nHardware Port: Ethernet\nDevice: en8\n")
+	if q["en7"] != portUSB || q["en8"] != "" {
+		t.Fatalf("%v", q)
 	}
 }
 
@@ -210,6 +249,11 @@ func TestLinkAdvice(t *testing.T) {
 	self.Port = portThunderbolt
 	if linkAdvice(linkPair{Local: self, Remote: tb, Kind: cluster.RouteDirect}, false) == "" {
 		t.Fatal("169.254 must get advice")
+	}
+	usb := iface("en19", "169.254.253.154/16", "")
+	usb.Port = portUSB
+	if a := linkAdvice(linkPair{Local: usb, Remote: self, Kind: cluster.RouteDirect}, false); a != "" {
+		t.Fatalf("a USB-C cable cannot get fixed addresses: %s", a)
 	}
 	tb2 := iface("en2", "10.0.7.1/24", "rdma_en2")
 	if a := linkAdvice(linkPair{Local: tb2, Remote: tb, Kind: cluster.RouteRDMA}, true); a != "" {

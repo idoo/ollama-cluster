@@ -14,6 +14,104 @@ var fwWorker = cluster.Worker{Addr: "10.100.48.2", LocalAddr: "10.100.48.1", RPC
 var fwTwo = cluster.Worker{Addr: "10.100.48.2", LocalAddr: "10.100.48.1", Kind: cluster.RouteDirect, RPCPort: 50052, StatusPort: 50053,
 	LAN: &cluster.Route{Addr: "192.168.1.20", LocalAddr: "192.168.1.10"}}
 
+// fwUSB takes a USB-C cable (self-assigned addresses) and has the local
+// network; fwUSBOnly has the cable alone, so no fixed address of the head.
+var (
+	fwUSB = cluster.Worker{Addr: "169.254.190.5", LocalAddr: "169.254.253.154", Kind: cluster.RouteDirect, RPCPort: 50052, StatusPort: 50053,
+		AutoCable: true, Host: "air.local", LAN: &cluster.Route{Addr: "192.168.1.20", LocalAddr: "192.168.1.10"}}
+	fwUSBOnly = cluster.Worker{Addr: "169.254.190.5", LocalAddr: "169.254.253.154", Kind: cluster.RouteDirect, RPCPort: 50052, StatusPort: 50053,
+		AutoCable: true, Host: "air.local"}
+)
+
+func TestFirewallAutoCable(t *testing.T) {
+	if got := fwSources(fwTwo); strings.Join(got, ",") != "10.100.48.1,192.168.1.10" {
+		t.Errorf("sources without cable: %v", got)
+	}
+	if got := fwSources(fwUSB); strings.Join(got, ",") != "192.168.1.10,169.254.0.0/16" {
+		t.Errorf("sources with cable and LAN: %v", got)
+	}
+	if got := fwSources(fwUSBOnly); strings.Join(got, ",") != "169.254.0.0/16" {
+		t.Errorf("sources with cable only: %v", got)
+	}
+	if got := fwSourcesText(fwUSB); got != "192.168.1.10 and 169.254.0.0/16 (cable with self-assigned addresses)" {
+		t.Errorf("text: %s", got)
+	}
+	if got := fwSourcesText(fwTwo); got != "10.100.48.1 and 192.168.1.10" {
+		t.Errorf("text without cable: %s", got)
+	}
+
+	jump := "iptables -A OLLAMA_CLUSTER -j DROP && iptables -I INPUT"
+	if got := firewallAddCommand(toolIptables, fwUSB, "sudo -n"); !strings.Contains(got, "-A OLLAMA_CLUSTER -s 192.168.1.10 -j RETURN && iptables -A OLLAMA_CLUSTER -s 169.254.0.0/16 -j RETURN && "+jump) ||
+		strings.Contains(got, "169.254.253.154") {
+		t.Errorf("iptables cable and LAN: %s", got)
+	}
+	if got := firewallAddCommand(toolIptables, fwUSBOnly, "sudo -n"); !strings.Contains(got, "iptables -F OLLAMA_CLUSTER && iptables -A OLLAMA_CLUSTER -s 169.254.0.0/16 -j RETURN && "+jump) {
+		t.Errorf("iptables cable only: %s", got)
+	}
+	if nft := nftRuleset(fwUSB); !strings.Contains(nft, "ip saddr != { 192.168.1.10, 169.254.0.0/16 } drop") || strings.Count(nft, "drop") != 1 {
+		t.Errorf("nft cable and LAN: %s", nft)
+	}
+	if nft := nftRuleset(fwUSBOnly); !strings.Contains(nft, "ip saddr != { 169.254.0.0/16 } drop") {
+		t.Errorf("nft cable only: %s", nft)
+	}
+	if pf := pfRules(fwUSB); pf[0] != "table <ollama_cluster> const { 192.168.1.10, 169.254.0.0/16 }" {
+		t.Errorf("pf cable and LAN: %q", pf)
+	}
+	if pf := pfRules(fwUSBOnly); pf[0] != "table <ollama_cluster> const { 169.254.0.0/16 }" {
+		t.Errorf("pf cable only: %q", pf)
+	}
+
+	// the probe recognises what the generators above add, and a rule without
+	// the range is outdated for a cable worker
+	mac, macOnly := fwUSB, fwUSBOnly
+	mac.OS, macOnly.OS = "darwin", "darwin"
+	pfList := func(table ...string) string {
+		var b strings.Builder
+		b.WriteString("tool=pfctl\n")
+		for _, p := range workerPorts(mac) {
+			b.WriteString("block drop in quick on ! lo0 inet proto tcp from ! <ollama_cluster> to any port = " + strconv.Itoa(p) + "\n")
+		}
+		b.WriteString("rc=0\n")
+		for _, a := range table {
+			b.WriteString("   " + a + "\n")
+		}
+		return b.String() + "table=0\n"
+	}
+	chain := func(srcs ...string) string {
+		s := "tool=iptables\n-N OLLAMA_CLUSTER\n"
+		for _, a := range srcs {
+			s += "-A OLLAMA_CLUSTER -s " + a + " -j RETURN\n"
+		}
+		return s + "-A OLLAMA_CLUSTER -j DROP\nchain=0\nrc=0\nold=1\nlegacy=1\n"
+	}
+	nftList := func(saddr string) string {
+		return "tool=nft\ntable inet ollama_cluster {\n\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\tiifname != \"lo\" tcp dport { 50052, 50053, 50054, 50055, 51052, 51054, 51055 } ip saddr != " + saddr + " drop\n\t}\n}\nrc=0\n"
+	}
+	cases := []struct {
+		name  string
+		w     cluster.Worker
+		out   string
+		state string
+	}{
+		{"iptables cable and LAN current", fwUSB, chain("192.168.1.10/32", "169.254.0.0/16"), fwPresent},
+		{"iptables cable only current", fwUSBOnly, chain("169.254.0.0/16"), fwPresent},
+		{"iptables cable worker, rule without range", fwUSB, chain("192.168.1.10/32"), fwOutdated},
+		{"iptables plain worker, rule with range", fwTwo, chain("10.100.48.1/32", "192.168.1.10/32", "169.254.0.0/16"), fwOutdated},
+		{"iptables cable worker, single-source rule", fwUSB, "tool=iptables\nchain=1\nrc=1\nold=0\nlegacy=1\n", fwOutdated},
+		{"nft cable and LAN current", fwUSB, nftList("{ 169.254.0.0/16, 192.168.1.10 }"), fwPresent},
+		{"nft cable only current", fwUSBOnly, nftList("169.254.0.0/16"), fwPresent},
+		{"nft cable worker, rule without range", fwUSB, nftList("192.168.1.10"), fwOutdated},
+		{"pf cable and LAN current", mac, pfList("192.168.1.10", "169.254.0.0/16"), fwPresent},
+		{"pf cable only current", macOnly, pfList("169.254.0.0/16"), fwPresent},
+		{"pf cable worker, table without range", mac, pfList("192.168.1.10"), fwOutdated},
+	}
+	for _, c := range cases {
+		if _, state := parseFirewallProbe(c.w, c.out); state != c.state {
+			t.Errorf("%s: got %q, want %q", c.name, state, c.state)
+		}
+	}
+}
+
 const fwPorts = "50052, 50054, 50055, 51052, 51054, 51055, 50053"
 
 func TestFirewallRules(t *testing.T) {
@@ -163,6 +261,11 @@ func TestFirewallListenAddrs(t *testing.T) {
 	lan := cluster.Worker{Addr: "192.168.1.20", Kind: cluster.RouteLAN}
 	if got := listenAddrs(lan); got != "the local network address 192.168.1.20" {
 		t.Errorf("lan: %s", got)
+	}
+	usb := cluster.Worker{Name: "air", Kind: cluster.RouteDirect, Addr: "169.254.190.5", LocalAddr: "169.254.253.154", AutoCable: true, Host: "air.local",
+		LAN: &cluster.Route{Kind: cluster.RouteLAN, Addr: "192.168.1.20", LocalAddr: "192.168.1.10"}}
+	if got := listenAddrs(usb); got != "the local network address 192.168.1.20 and a cable with self-assigned addresses" {
+		t.Errorf("auto cable: %s", got)
 	}
 }
 

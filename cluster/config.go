@@ -13,6 +13,7 @@
 package cluster
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -132,6 +133,22 @@ type Worker struct {
 	// RouteLAN. Empty for workers added before it was recorded.
 	Kind string `json:"link,omitempty"`
 
+	// AutoCable makes a cable with self-assigned addresses a route: the
+	// worker also serves on the 169.254.x.x addresses of its wired
+	// interfaces, which is what a USB-C cable between two Macs gets. The
+	// system picks these addresses again when the cable is plugged in, so
+	// they are not recorded: while this machine has such an address, it
+	// looks the worker up by Host (FindCable).
+	AutoCable bool `json:"auto_cable,omitempty"`
+
+	// Host is the Bonjour name of the worker, e.g. "air.local". 'add'
+	// records it with AutoCable.
+	Host string `json:"host,omitempty"`
+
+	// cable is the route over the self-assigned cable as LoadConfig found it
+	// now; nil while no such cable is plugged or the worker is not on it.
+	cable *Route
+
 	// LAN is the same worker on the local network, set when it was added
 	// with --allow-lan next to a direct cable. Models go over it while the
 	// cable is unplugged.
@@ -180,6 +197,13 @@ type Route struct {
 	LocalAddr string `json:"local_addr,omitempty"`
 }
 
+// SelfAssigned reports a route on addresses the system assigned itself
+// (169.254.x.x): they change when the cable is plugged in again.
+func (r Route) SelfAssigned() bool {
+	ip := net.ParseIP(r.Addr)
+	return ip != nil && ip.To4() != nil && ip.IsLinkLocalUnicast()
+}
+
 // Location is a directory holding Hugging Face repository copies. Locations
 // are ordered from the best (fastest) to the worst.
 type Location struct {
@@ -200,26 +224,45 @@ func (w Worker) StatusAddr() string {
 	return net.JoinHostPort(w.Addr, strconv.Itoa(w.statusPort()))
 }
 
-// Routes are the ways to the worker, best first: the route of Addr, then the
-// local network when the worker has both.
+// Routes are the ways to the worker, best first: a cable with fixed
+// addresses, the cable with self-assigned addresses found now (AutoCable),
+// then the local network. With AutoCable a recorded self-assigned route is
+// only the pair seen by 'add': the one found now replaces it.
 func (w Worker) Routes() []Route {
-	routes := []Route{{Kind: w.Kind, Addr: w.Addr, LocalAddr: w.LocalAddr}}
+	first := Route{Kind: w.Kind, Addr: w.Addr, LocalAddr: w.LocalAddr}
+	var routes []Route
+	switch {
+	case w.cable == nil:
+		routes = append(routes, first)
+	case w.AutoCable && first.SelfAssigned():
+		routes = append(routes, *w.cable)
+	case first.Kind == RouteLAN:
+		routes = append(routes, *w.cable, first)
+	default:
+		routes = append(routes, first, *w.cable)
+	}
 	if w.LAN != nil && w.LAN.Addr != "" && w.LAN.Addr != w.Addr {
 		routes = append(routes, Route{Kind: RouteLAN, Addr: w.LAN.Addr, LocalAddr: w.LAN.LocalAddr})
 	}
 	return routes
 }
 
+// WithCable returns the worker with r as the cable with self-assigned
+// addresses found now, nil for none. LoadConfig sets it from FindCable.
+func (w Worker) WithCable(r *Route) Worker {
+	w.cable = r
+	return w
+}
+
 // Via returns the worker as it is reached over r: Addr, LocalAddr and Kind
 // are those of r and it has no other route, so Endpoint, StatusAddr and
 // everything built on them name that route.
 func (w Worker) Via(r Route) Worker {
-	w.Addr, w.LocalAddr, w.Kind, w.LAN = r.Addr, r.LocalAddr, r.Kind, nil
+	w.Addr, w.LocalAddr, w.Kind, w.LAN, w.cable = r.Addr, r.LocalAddr, r.Kind, nil, nil
 	return w
 }
 
-// Addrs are the addresses of the worker on all its routes, best first: the
-// addresses the worker listens on.
+// Addrs are the addresses of the worker on all its routes now, best first.
 func (w Worker) Addrs() []string {
 	var addrs []string
 	for _, r := range w.Routes() {
@@ -228,14 +271,29 @@ func (w Worker) Addrs() []string {
 	return addrs
 }
 
-// HeadAddrs are the addresses of this machine on the routes to the worker:
-// the only sources the worker firewall admits.
+// FixedAddrs are the addresses the worker is told to listen on (worker
+// --addr), best first. With AutoCable the self-assigned ones are left out:
+// the worker finds those itself (worker --auto-cable).
+func (w Worker) FixedAddrs() []string {
+	var addrs []string
+	for _, r := range w.WithCable(nil).Routes() {
+		if !(w.AutoCable && r.SelfAssigned()) {
+			addrs = append(addrs, r.Addr)
+		}
+	}
+	return addrs
+}
+
+// HeadAddrs are the fixed addresses of this machine on the routes to the
+// worker: the sources the worker firewall admits. With AutoCable it also
+// admits SelfAssignedNet, and the self-assigned addresses are left out here.
 func (w Worker) HeadAddrs() []string {
 	var addrs []string
 	for _, r := range w.Routes() {
-		if r.LocalAddr != "" && !slices.Contains(addrs, r.LocalAddr) {
-			addrs = append(addrs, r.LocalAddr)
+		if r.LocalAddr == "" || slices.Contains(addrs, r.LocalAddr) || (w.AutoCable && r.SelfAssigned()) {
+			continue
 		}
+		addrs = append(addrs, r.LocalAddr)
 	}
 	return addrs
 }
@@ -418,9 +476,20 @@ func ConfigPath() string {
 }
 
 // LoadConfig reads the cluster configuration. A missing file is an empty
-// configuration, not an error.
+// configuration, not an error. Workers with AutoCable get the cable with
+// self-assigned addresses that is plugged in now (FindCable).
 func LoadConfig() (*Config, error) {
-	return LoadConfigFile(ConfigPath())
+	c, err := LoadConfigFile(ConfigPath())
+	if err != nil {
+		return nil, err
+	}
+	for i, w := range c.Workers {
+		if w.AutoCable && !w.Disabled {
+			r, _ := findCable(context.Background(), w)
+			c.Workers[i] = w.WithCable(r)
+		}
+	}
+	return c, nil
 }
 
 // LoadConfigFile reads the cluster configuration from path.

@@ -89,6 +89,7 @@ func workerCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringArrayVar(&opts.Addrs, "addr", nil, "address to listen on, one per route to the main Ollama, best first (repeat the flag)")
+	cmd.Flags().BoolVar(&opts.AutoCable, "auto-cable", false, "also listen on the self-assigned addresses (169.254.x.x) of wired interfaces: a USB-C cable to the main Mac")
 	cmd.Flags().IntVar(&opts.RPCPort, "port", cluster.DefaultRPCPort, "RPC port")
 	cmd.Flags().IntVar(&opts.StatusPort, "status-port", cluster.DefaultStatusPort, "status port")
 	cmd.Flags().BoolVar(&opts.Cache, "cache", false, "enable the RPC tensor cache")

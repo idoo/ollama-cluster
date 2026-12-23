@@ -2,6 +2,7 @@ package llm
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -28,10 +29,12 @@ import (
 // several times slower than on one machine.
 
 // The RPC servers of the worker reserved for each llama-server (the first
-// RPC endpoint of a worker to the reserved one), by llama-server PID.
+// RPC endpoint of a worker to the reserved one), by llama-server PID, and
+// what stops the watch of their routes.
 var (
 	workerSlotsMu sync.Mutex
 	workerSlots   = map[int]map[string]string{}
+	routeWatches  = map[int]context.CancelFunc{}
 )
 
 func registerWorkerSlots(pid int, slots map[string]string) {
@@ -46,7 +49,72 @@ func registerWorkerSlots(pid int, slots map[string]string) {
 func unregisterWorkerSlots(pid int) {
 	workerSlotsMu.Lock()
 	delete(workerSlots, pid)
+	if stop := routeWatches[pid]; stop != nil {
+		stop()
+		delete(routeWatches, pid)
+	}
 	workerSlotsMu.Unlock()
+}
+
+// How the routes of the worker slots of a running llama-server are watched;
+// tests replace them.
+var (
+	routeWatchEvery = 2 * time.Second
+	routeGoneGrace  = cluster.RouteGoneGrace
+	endpointUp      = cluster.EndpointUp
+)
+
+// watchWorkerRoutes stops the llama-server with this PID when the route of
+// a worker slot it uses has been gone for the grace: the cable was
+// unplugged, or plugged in again with other addresses. Nothing closes the
+// connection then, so the requests of the model would hang until TCP gives
+// up, and the worker has given the model up by that time anyway. The
+// request in flight fails and the next one loads the model again over the
+// routes that are up. A route that never looked up says nothing (a
+// container may not see the interfaces of its host), so it stops nothing.
+func watchWorkerRoutes(pid int, slots map[string]string, stop func()) {
+	if len(slots) == 0 {
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	workerSlotsMu.Lock()
+	routeWatches[pid] = cancel
+	workerSlotsMu.Unlock()
+
+	every, grace, up := routeWatchEvery, routeGoneGrace, endpointUp
+	go func() {
+		t := time.NewTicker(every)
+		defer t.Stop()
+		seenUp := false
+		var goneSince time.Time
+		for {
+			var now time.Time
+			select {
+			case <-ctx.Done():
+				return
+			case now = <-t.C:
+			}
+			gone := ""
+			for _, ep := range slots {
+				if !up(ep) {
+					gone = ep
+					break
+				}
+			}
+			switch {
+			case gone == "":
+				seenUp, goneSince = true, time.Time{}
+			case !seenUp:
+			case goneSince.IsZero():
+				goneSince = now
+			case now.Sub(goneSince) >= grace:
+				slog.Warn("the route to a cluster worker is gone, stopping the runner of its model; the next request loads the model again",
+					"endpoint", gone, "pid", pid, "gone_for", now.Sub(goneSince).Round(time.Second))
+				stop()
+				return
+			}
+		}
+	}()
 }
 
 func workerSlotsOf(pid int) map[string]string {

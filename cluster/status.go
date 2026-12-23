@@ -302,6 +302,38 @@ func routeUp(r Route, local []string) bool {
 	})
 }
 
+// RouteGoneGrace is how long a route may be missing before the model on it
+// is given up, on both sides: a link that renegotiates is back sooner. A
+// cable that is unplugged sends no reset, so neither side learns it from the
+// connection. After the grace the worker stops the RPC server of the model
+// and the main Ollama stops its runner, whose requests would otherwise hang
+// until TCP gives up.
+const RouteGoneGrace = 6 * time.Second
+
+// EndpointUp reports whether the RPC endpoint is on a route that exists now:
+// a worker has a route with that address and this machine has its end of it
+// on an interface with a link. The endpoint of a self-assigned cable that
+// was plugged in again with other addresses belongs to no route.
+func EndpointUp(ep string) bool {
+	host, _, err := net.SplitHostPort(ep)
+	if err != nil {
+		return false
+	}
+	cfg, err := LoadConfig()
+	if err != nil {
+		return true // cannot tell
+	}
+	local := localAddrs()
+	for _, w := range cfg.Workers {
+		for _, r := range w.Routes() {
+			if r.Addr == host {
+				return routeUp(r, local)
+			}
+		}
+	}
+	return false
+}
+
 // routeEndpoints are the RPC endpoints of the worker on all its routes.
 func routeEndpoints(w Worker) []string {
 	var eps []string
@@ -375,6 +407,7 @@ func CheckWorker(ctx context.Context, w Worker) WorkerCheck {
 				for _, i := range try[:started] {
 					if i != a.route && states[i].Error == "" {
 						states[i].Error = fmt.Sprintf("no answer within %s", routeHeadStart)
+						forgetFailedCable(w, routes[i])
 					}
 				}
 				c := checkStatus(w.Via(routes[a.route]), a.st)
@@ -390,6 +423,7 @@ func CheckWorker(ctx context.Context, w Worker) WorkerCheck {
 				err = lne.Err
 			}
 			states[a.route].Error = err.Error()
+			forgetFailedCable(w, routes[a.route])
 			if started < len(try) {
 				// a route that failed gives up the rest of its head start
 				startNext()
@@ -420,10 +454,14 @@ func unreachableProblem(w Worker, states []RouteState) string {
 		case s.Error != "":
 			parts = append(parts, fmt.Sprintf("worker %s does not answer on %s (%s)", w.Label(), w.Via(s.Route).StatusAddr(), s.Error))
 			if cable {
-				hint = " Check that it is powered on and the direct cable is connected."
+				hint = fmt.Sprintf(" Check that it is powered on and the %s is connected.", cableName(s.Route))
 			} else if hint == "" {
 				hint = " Check that it is powered on and on the same network as this machine."
 			}
+		case cable && s.SelfAssigned():
+			// the addresses of this cable are new on every plug, so the
+			// recorded one says nothing
+			parts = append(parts, fmt.Sprintf("the USB-C cable to worker %s is not connected", w.Label()))
 		case cable:
 			parts = append(parts, fmt.Sprintf("the cable to worker %s is not connected (this machine has no address %s)", w.Label(), s.LocalAddr))
 		default:
@@ -431,6 +469,26 @@ func unreachableProblem(w Worker, states []RouteState) string {
 		}
 	}
 	return strings.Join(parts, "; ") + "." + hint
+}
+
+// cableName is how messages call the cable of a cable route: one with
+// self-assigned addresses is the USB network link two Macs make of any
+// USB-C cable.
+func cableName(r Route) string {
+	if r.SelfAssigned() {
+		return "USB-C cable"
+	}
+	return "direct cable"
+}
+
+// forgetFailedCable drops the lookup that gave the self-assigned cable route
+// r when the worker did not answer on it: the cable may have been plugged in
+// again, and then both ends have other addresses. The next LoadConfig looks
+// the worker up again.
+func forgetFailedCable(w Worker, r Route) {
+	if w.AutoCable && r.Kind != RouteLAN && r.SelfAssigned() {
+		ForgetCable(w)
+	}
 }
 
 // checkStatus decides whether a worker that answered can be used.
@@ -572,9 +630,9 @@ func fallbackNote(c WorkerCheck) string {
 		switch {
 		case r.Used || r.Kind == RouteLAN:
 		case !r.Up:
-			return ", reached over the local network: the cable is not connected"
+			return ", reached over the local network: the " + strings.TrimPrefix(cableName(r.Route), "direct ") + " is not connected"
 		default:
-			return ", reached over the local network: it does not answer over the cable"
+			return ", reached over the local network: it does not answer over the " + strings.TrimPrefix(cableName(r.Route), "direct ")
 		}
 	}
 	return ""
@@ -671,6 +729,14 @@ func Released(endpoints []string) {
 	}
 	now := time.Now()
 	releasedMu.Lock()
+	// a release nothing waits for any more is dropped here: the endpoint of
+	// a self-assigned cable that was unplugged belongs to no route, so no
+	// check would settle it
+	for ep, t := range released {
+		if now.Sub(t) > releaseGrace {
+			delete(released, ep)
+		}
+	}
 	for _, ep := range endpoints {
 		released[ep] = now
 	}
@@ -725,6 +791,25 @@ func checkAfterRelease(ctx context.Context, w Worker) WorkerCheck {
 		releasedMu.Unlock()
 	}
 	return c
+}
+
+// selfAssignedEndpoint reports whether the RPC endpoint ep is on a
+// self-assigned address, so on a cable whose addresses change with every
+// plug.
+func selfAssignedEndpoint(ep string) bool {
+	host, _, err := net.SplitHostPort(ep)
+	return err == nil && Route{Addr: host}.SelfAssigned()
+}
+
+// errEndpointGone is the error for an RPC endpoint no worker has now. A
+// model planned over a self-assigned cable that was unplugged or plugged in
+// again since names addresses the worker no longer has; the caller places
+// the model again.
+func errEndpointGone(ep string) error {
+	if selfAssignedEndpoint(ep) {
+		return fmt.Errorf("the cable route %s is gone: the USB-C cable was unplugged or plugged in again and has other addresses now", ep)
+	}
+	return fmt.Errorf("worker %s is no longer configured", ep)
 }
 
 // IsRemote reports whether a device is a worker device.
@@ -790,7 +875,7 @@ func VerifyEndpoints(ctx context.Context, endpoints []string) error {
 		// worker is checked over that route only
 		w, ok := cfg.WorkerByEndpoint(ep)
 		if !ok {
-			return fmt.Errorf("worker %s is no longer configured", ep)
+			return errEndpointGone(ep)
 		}
 		c := CheckWorker(ctx, w)
 		label := w.Label()

@@ -65,7 +65,7 @@ func AcquireSlots(ctx context.Context, endpoints []string) (map[string]string, e
 		w, ok := cfg.WorkerByEndpoint(ep)
 		if !ok {
 			ReleaseSlots(ctx, slots)
-			return nil, fmt.Errorf("worker %s is no longer configured", ep)
+			return nil, errEndpointGone(ep)
 		}
 		lease, err := acquireSlot(ctx, w)
 		if err != nil {
