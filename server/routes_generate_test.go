@@ -825,6 +825,8 @@ func TestGenerateInklingImageAfterContext(t *testing.T) {
 
 func TestGenerateChatRemote(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	setTestHome(t, t.TempDir())
+	t.Setenv("OLLAMA_NO_CLOUD", "0")
 
 	rs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
