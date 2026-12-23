@@ -66,6 +66,7 @@ func printStatus(m *mainOllama) {
 			}
 			parts = append(parts, c.Status.TransportLabel(), busyState(c))
 			fmt.Printf("  worker %-19s %s\n", c.Worker.Label(), strings.Join(parts, ", "))
+			fmt.Printf("  %-26s %s\n", "", workerSpeedLine(c.Worker.Name, time.Now()))
 		}
 	}
 	if len(st.Config.Workers) == 0 {
@@ -249,6 +250,14 @@ func runDoctor(cmd *cobra.Command, fix bool) error {
 	for _, w := range st.Config.Workers {
 		if w.Disabled {
 			r.info("Worker", w.Label()+" disabled in the configuration")
+		}
+	}
+
+	if c, ok := speedCheck(st.Workers, time.Now()); ok {
+		if c.ok {
+			r.ok("Speed", c.value)
+		} else {
+			r.warn("Speed", c.value, c.why, c.fix)
 		}
 	}
 
@@ -955,4 +964,30 @@ func times(n int) string {
 		return "1 time"
 	}
 	return strconv.Itoa(n) + " times"
+}
+
+// speedRow is the doctor row about the speed comparison of the machines.
+type speedRow struct {
+	ok              bool
+	value, why, fix string
+}
+
+// speedCheck is the doctor row for the comparison of this machine with the
+// one usable worker; false without exactly one.
+func speedCheck(workers []cluster.WorkerCheck, now time.Time) (speedRow, bool) {
+	name := benchWorkerName(&cluster.StatusResponse{Workers: workers})
+	if name == "" {
+		return speedRow{}, false
+	}
+	const why = "Models without a rule stay on this machine even if the worker is faster."
+	ratio, ok := cluster.WorkerSpeedRatio(name)
+	cs := cluster.SpeedComparisons(name)
+	switch {
+	case ok && len(cs) > 0:
+		return speedRow{ok: true, value: fmt.Sprintf("worker %s %.1fx this machine (%s)", name, ratio, ago(now.Sub(cs[0].Time)))}, true
+	case len(cs) > 0:
+		return speedRow{value: fmt.Sprintf("worker %s last compared %s", name, ago(now.Sub(cs[0].Time))), why: why, fix: speedCompareCmd}, true
+	default:
+		return speedRow{value: fmt.Sprintf("worker %s never compared with this machine", name), why: why, fix: speedCompareCmd}, true
+	}
 }

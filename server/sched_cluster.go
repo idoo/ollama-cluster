@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -20,10 +23,11 @@ import (
 const clusterLocalFitPercent = 90
 
 // selectModelPlacement is selectLlamaServerPlacementWithReclaim for a named
-// model, so placement rules for single models apply.
-func selectModelPlacement(model string, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, predictedVRAM, reclaimable uint64, opts api.Options) ([]ml.DeviceInfo, api.Options) {
+// model, so placement rules for single models apply. modelPath is the model's
+// file, to ask whether a worker already has it.
+func selectModelPlacement(model, modelPath string, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, predictedVRAM, reclaimable uint64, opts api.Options) ([]ml.DeviceInfo, api.Options) {
 	if local, remote := cluster.SplitDevices(gpus); len(remote) > 0 {
-		return selectClusterPlacement(model, systemInfo, local, remote, predictedVRAM, reclaimable, opts)
+		return selectClusterPlacementFor(model, modelPath, systemInfo, local, remote, predictedVRAM, reclaimable, opts)
 	}
 	selected, launchOpts := selectLlamaServerPlacementWithReclaim(systemInfo, gpus, predictedVRAM, reclaimable, opts)
 	// memory kept free here holds also while no worker is usable
@@ -44,14 +48,90 @@ func workersOnly(gpus []ml.DeviceInfo) bool {
 // there; it matches the llama-server default fit target.
 const workerMargin = 1024 * format.MebiByte
 
+// clusterProbeTimeout bounds each question the placement asks a worker: a
+// worker that does not answer at once is treated as not having what was
+// asked, and the model is placed as before.
+const clusterProbeTimeout = time.Second
+
+// workerRunsModels reports whether the worker runs models in a llama-server
+// of its own (and OLLAMA_CLUSTER_NATIVE does not turn it off); tests replace
+// it. It asks the worker: the scheduler keeps no status with its features.
+var workerRunsModels = func(w cluster.Worker) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), clusterProbeTimeout)
+	defer cancel()
+	return cluster.WorkerHasRunners(ctx, w)
+}
+
+// workerHasModel reports whether the worker already holds the model file at
+// path, so a native runner starts without sending it; tests replace it. A
+// file outside the blob store would have to be hashed first, which takes
+// longer than the answer is worth: it counts as not there.
+var workerHasModel = func(w cluster.Worker, path string) bool {
+	if path == "" {
+		return false
+	}
+	file, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	ref, err := cluster.BlobRef(file)
+	if err != nil {
+		return false
+	}
+	fi, err := os.Stat(file)
+	if err != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), clusterProbeTimeout)
+	defer cancel()
+	return cluster.WorkerHasBlob(ctx, w, ref, fi.Size())
+}
+
+// isCable reports whether the worker is reached over a direct cable now,
+// where sending a model file takes seconds.
+func isCable(w cluster.Worker) bool {
+	return w.Kind == cluster.RouteDirect || w.Kind == cluster.RouteRDMA
+}
+
+// workerOfEndpoint is the configured worker behind an RPC endpoint, as it is
+// reached over the route of that endpoint. The endpoint of a reserved RPC
+// server has another port than the configured one, so the host alone decides
+// when the whole endpoint is not known. It is a copy of workerOfEndpoint in
+// llm/remote_runner.go, which the native runner uses for the same lookup.
+func workerOfEndpoint(cfg *cluster.Config, ep string) (cluster.Worker, bool) {
+	if w, ok := cfg.WorkerByEndpoint(ep); ok {
+		return w, true
+	}
+	host, _, err := net.SplitHostPort(ep)
+	if err != nil {
+		return cluster.Worker{}, false
+	}
+	for _, w := range cfg.ActiveWorkers() {
+		for _, r := range w.Routes() {
+			if r.Addr == host {
+				return w.Via(r), true
+			}
+		}
+	}
+	return cluster.Worker{}, false
+}
+
 // selectClusterPlacement places a model when cluster worker devices are
-// available. Under the default policy a worker is used only when the model
-// does not fit on this machine, counting memory that unloading other Ollama
-// models would free; small models never pay for the trip over the link and
-// the worker stays free for the models that need it. The cluster config can
-// keep memory free on this machine, send models from a size up to the worker
-// first (worker-first) and fix the placement of single models.
+// available. Under the default policy, with one worker, the whole model goes
+// to the faster of the two machines when it has room now, else to the other
+// one, else here after unloading idle models, else it is split with the
+// faster machine filled first (autoPlacement). A faster machine is worth
+// more than keeping the model here: a model split by layers waits for the
+// network at every token. The cluster config can keep memory free on this
+// machine, send models from a size up to the worker first (worker-first) and
+// fix the placement of single models.
 func selectClusterPlacement(model string, systemInfo ml.SystemInfo, local, remote []ml.DeviceInfo, predictedVRAM, reclaimable uint64, opts api.Options) ([]ml.DeviceInfo, api.Options) {
+	return selectClusterPlacementFor(model, "", systemInfo, local, remote, predictedVRAM, reclaimable, opts)
+}
+
+// selectClusterPlacementFor is selectClusterPlacement for the model file at
+// modelPath ("" when unknown).
+func selectClusterPlacementFor(model, modelPath string, systemInfo ml.SystemInfo, local, remote []ml.DeviceInfo, predictedVRAM, reclaimable uint64, opts api.Options) ([]ml.DeviceInfo, api.Options) {
 	cfg, err := cluster.LoadConfig()
 	if err != nil {
 		cfg = &cluster.Config{}
@@ -147,10 +227,6 @@ func selectClusterPlacement(model string, systemInfo ml.SystemInfo, local, remot
 			place = cluster.PlaceSplit
 		}
 	}
-	if place == cluster.PlaceAuto && (predictedVRAM == 0 || predictedVRAM <= capacity*clusterLocalFitPercent/100) {
-		return localOnly("fits on this machine")
-	}
-
 	var workers []ml.DeviceInfo
 	var workersFree uint64
 	for _, d := range remote {
@@ -158,6 +234,48 @@ func selectClusterPlacement(model string, systemInfo ml.SystemInfo, local, remot
 			workers = append(workers, d)
 			workersFree += d.FreeMemory
 		}
+	}
+
+	reason := "placement " + place
+	// worker-first keeps models below its size here; only the default policy
+	// weighs the speeds of the machines
+	defaultPolicy := cfg.Policy == "" || cfg.Policy == cluster.PolicyAuto
+	if place == cluster.PlaceAuto && defaultPolicy && len(cluster.Endpoints(workers)) == 1 {
+		free := localAvailable - min(keepFree, localAvailable)
+		w, found := workerOfEndpoint(cfg, cluster.Endpoints(workers)[0])
+		ratio, known := 0.0, false
+		if found {
+			ratio, known = workerSpeedRatio(w.Name)
+		}
+		p, why := autoPlacement(predictedVRAM, free, capacity, workersFree, ratio, known)
+		fitsHere := predictedVRAM == 0 || predictedVRAM <= capacity*clusterLocalFitPercent/100
+		// what the placement was before the speeds counted: here when it fits
+		// after unloading, else split with this machine filled first
+		same := (p == cluster.PlaceHere && fitsHere) || (p == cluster.PlaceAuto && !fitsHere)
+		// A model whole on the worker is fast only in a llama-server of the
+		// worker's own; through RPC a small model is slower there than here.
+		// Without that, or without knowing the worker, nothing changes.
+		if same || (found && workerRunsModels(w)) {
+			if p == cluster.PlaceWorker && fitsHere && predictedVRAM <= workersFree*clusterLocalFitPercent/100 && !isCable(w) && !workerHasModel(w, modelPath) {
+				// The first load sends the file over the link: minutes over
+				// a local network, for a model that would answer here at once.
+				p = cluster.PlaceHere
+				why += fmt.Sprintf(", but the model's file is not there yet and the route is the local network; ollama cluster policy model %s worker sends it", model)
+			}
+			place, reason = p, why
+			if place == cluster.PlaceHere {
+				slog.Info("keeping model on this machine", "model", model,
+					"predicted", format.HumanBytes2(predictedVRAM),
+					"local_available", format.HumanBytes2(free),
+					"local_reclaimable", format.HumanBytes2(reclaimable),
+					"worker_available", format.HumanBytes2(workersFree),
+					"reason", reason)
+				return localOnly(reason)
+			}
+		}
+	}
+	if place == cluster.PlaceAuto && (predictedVRAM == 0 || predictedVRAM <= capacity*clusterLocalFitPercent/100) {
+		return localOnly("fits on this machine")
 	}
 	if len(workers) == 0 {
 		return localOnly("cluster workers busy")
@@ -172,7 +290,8 @@ func selectClusterPlacement(model string, systemInfo ml.SystemInfo, local, remot
 	if place == cluster.PlaceWorker && len(cluster.Endpoints(workers)) == 1 && predictedVRAM <= workersFree*clusterLocalFitPercent/100 {
 		slog.Info("placing model on the cluster worker", "model", model,
 			"predicted", format.HumanBytes2(predictedVRAM),
-			"worker_available", format.HumanBytes2(workersFree))
+			"worker_available", format.HumanBytes2(workersFree),
+			"reason", reason)
 		logSelectedGPUGroup(append(local, remote...), workers)
 		return slices.Clone(workers), launchOpts
 	}
@@ -200,9 +319,67 @@ func selectClusterPlacement(model string, systemInfo ml.SystemInfo, local, remot
 		"local_reclaimable", format.HumanBytes2(reclaimable),
 		"keep_free_here", format.HumanBytes2(margin),
 		"workers_available", format.HumanBytes2(workersFree),
-		"placement", place)
+		"placement", place,
+		"reason", reason)
 	logSelectedGPUGroup(append(local, remote...), selected)
 	return selected, launchOpts
+}
+
+// fasterWorkerRatio is how many times as fast as this machine a worker must
+// generate to count as the faster machine; below it the gap is within what a
+// busy machine or another model varies by, and keeping a model here spares
+// the link.
+const fasterWorkerRatio = 1.15
+
+// workerSpeedRatio is cluster.WorkerSpeedRatio; tests replace it.
+var workerSpeedRatio = cluster.WorkerSpeedRatio
+
+// autoPlacement decides the placement of a model without a rule under the
+// default policy with one worker: PlaceHere, PlaceWorker (the whole model
+// there, or split with the worker filled first when it does not fit there)
+// or PlaceAuto (split with this machine filled first), and why in words for
+// the log. free is the memory free here now, capacity that plus what
+// unloading idle models here would free, both without what is kept free
+// here. No model is unloaded while one of the machines has room for the new
+// one.
+func autoPlacement(predictedVRAM, free, capacity, workersFree uint64, ratio float64, known bool) (string, string) {
+	fits := func(mem uint64) bool { return predictedVRAM == 0 || predictedVRAM <= mem*clusterLocalFitPercent/100 }
+	fitsWorker := predictedVRAM <= workersFree*clusterLocalFitPercent/100
+
+	if known && ratio >= fasterWorkerRatio {
+		switch {
+		case fitsWorker:
+			return cluster.PlaceWorker, fmt.Sprintf("the worker generates %.1f times as fast as this machine", ratio)
+		case fits(free):
+			return cluster.PlaceHere, "the faster worker has no room for the whole model, this machine has"
+		case fits(capacity):
+			return cluster.PlaceHere, "neither machine has room now; unloading idle models here makes room"
+		}
+		return cluster.PlaceWorker, "the model fits on neither machine; the faster worker is filled first"
+	}
+
+	if !known {
+		// Speeds never compared: as before, this machine first, also by
+		// unloading idle models here; the worker only takes a model that
+		// cannot fit here at all, and takes it whole when it can.
+		switch {
+		case fits(capacity):
+			return cluster.PlaceHere, "the speeds of the two machines were never compared; this machine has room"
+		case fitsWorker:
+			return cluster.PlaceWorker, "the model does not fit on this machine, even after unloading other models, and fits on the worker"
+		}
+		return cluster.PlaceAuto, "the model fits on neither machine; this machine is filled first"
+	}
+
+	switch {
+	case fits(free):
+		return cluster.PlaceHere, fmt.Sprintf("the worker is not faster than this machine (%.1f times its speed)", ratio)
+	case fitsWorker:
+		return cluster.PlaceWorker, "this machine has no room without unloading another model"
+	case fits(capacity):
+		return cluster.PlaceHere, "neither machine has room now; unloading idle models here makes room"
+	}
+	return cluster.PlaceAuto, "the model fits on neither machine; this machine is filled first"
 }
 
 // selectBothPlacement places the whole model on this machine and on one

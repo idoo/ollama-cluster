@@ -91,7 +91,9 @@ func TestSelectClusterPlacementPolicy(t *testing.T) {
 		return len(l), len(r)
 	}
 
-	// keep 40 GB free here: a 70 GB model no longer fits and is split with the margin
+	// keep 40 GB free here: a 70 GB model no longer fits and is split with
+	// the margin (the worker is not configured, so its speed and runner are
+	// unknown and the placement is as before)
 	save(cluster.Config{KeepFreeHere: 40 * format.GigaByte})
 	gpus, _ := selectClusterPlacement("m", sys, local, remote, 70*format.GigaByte, 0, opts)
 	if l, r := count(gpus); l != 1 || r != 1 || margin(gpus) != 40*format.GigaByte {
@@ -453,5 +455,217 @@ func TestWatchWorkerFallback(t *testing.T) {
 	}
 	if r.workerBack.Load() {
 		t.Fatal("unloaded model asked for a reload")
+	}
+}
+
+// Under the default policy with one worker the whole model goes to the
+// faster machine with room, else the other one, else here after unloading,
+// else it is split with the faster machine filled first.
+func TestSelectClusterPlacementAutoSpeed(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "cluster.json")
+	t.Setenv("OLLAMA_CLUSTER_CONFIG", cfgPath)
+	ratio, known := 0.0, false
+	old := workerSpeedRatio
+	workerSpeedRatio = func(name string) (float64, bool) {
+		if name != "w" {
+			t.Errorf("speed asked for worker %q", name)
+		}
+		return ratio, known
+	}
+	runs, hasFile := true, false
+	oldRuns, oldHas := workerRunsModels, workerHasModel
+	workerRunsModels = func(cluster.Worker) bool { return runs }
+	workerHasModel = func(_ cluster.Worker, path string) bool {
+		if path != "/models/m" {
+			t.Errorf("file asked for %q", path)
+		}
+		return hasFile
+	}
+	t.Cleanup(func() { workerSpeedRatio, workerRunsModels, workerHasModel = old, oldRuns, oldHas })
+	speed := func(r float64, ok bool) { ratio, known = r, ok }
+
+	worker := cluster.Worker{
+		Name: "w", Addr: "10.100.48.2", LocalAddr: "10.100.48.1", Kind: cluster.RouteDirect,
+		LAN: &cluster.Route{Kind: cluster.RouteLAN, Addr: "192.168.1.14", LocalAddr: "192.168.1.10"},
+	}
+	save := func(c cluster.Config) {
+		t.Helper()
+		c.Workers = []cluster.Worker{worker}
+		if err := c.SaveFile(cfgPath); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sys := ml.SystemInfo{TotalMemory: 128 * format.GigaByte, FreeMemory: 40 * format.GigaByte}
+	local := []ml.DeviceInfo{{DeviceID: ml.DeviceID{ID: "0", Library: "CUDA"}, Name: "CUDA0", Integrated: true, TotalMemory: 120 * format.GigaByte, FreeMemory: 40 * format.GigaByte}}
+	remote := []ml.DeviceInfo{{DeviceID: ml.DeviceID{ID: "10.100.48.2:50052/0", Library: cluster.RemoteLibrary}, Name: "RPC0[10.100.48.2:50052]", TotalMemory: 64 * format.GigaByte, FreeMemory: 60 * format.GigaByte}}
+	full := slices.Clone(remote)
+	full[0].FreeMemory = 10 * format.GigaByte
+	other := ml.DeviceInfo{DeviceID: ml.DeviceID{ID: "10.100.49.2:50052/0", Library: cluster.RemoteLibrary}, Name: "RPC0[10.100.49.2:50052]", TotalMemory: 64 * format.GigaByte, FreeMemory: 60 * format.GigaByte}
+	opts := api.DefaultOptions()
+	place := func(remote []ml.DeviceInfo, size, reclaim uint64, o api.Options) ([]ml.DeviceInfo, api.Options) {
+		return selectClusterPlacementFor("m", "/models/m", sys, local, remote, size*format.GigaByte, reclaim*format.GigaByte, o)
+	}
+	type want struct{ local, remote int }
+	got := func(gpus []ml.DeviceInfo) want {
+		l, r := cluster.SplitDevices(gpus)
+		return want{len(l), len(r)}
+	}
+	here, onWorker, split := want{1, 0}, want{0, 1}, want{1, 1}
+	margin := func(gpus []ml.DeviceInfo) uint64 {
+		for _, g := range gpus {
+			if !cluster.IsRemote(g) {
+				return g.ClusterFitMargin
+			}
+		}
+		return 0
+	}
+	save(cluster.Config{})
+
+	for _, c := range []struct {
+		name          string
+		ratio         float64
+		known         bool
+		remote        []ml.DeviceInfo
+		size, reclaim uint64
+		want          want
+	}{
+		{"worker faster, room on both", 3, true, remote, 20, 0, onWorker},
+		{"worker faster but full", 3, true, full, 20, 0, here},
+		{"worker faster, full, room here only after unloading", 3, true, full, 45, 20, here},
+		{"worker faster, fits neither", 3, true, remote, 100, 0, split},
+		{"worker slower", 0.5, true, remote, 20, 0, here},
+		{"worker slower, no room here without unloading", 0.5, true, remote, 50, 20, onWorker},
+		{"ratio unknown", 0, false, remote, 20, 0, here},
+		{"ratio unknown, room here after unloading", 0, false, remote, 50, 20, here},
+		{"ratio unknown, fits only the worker", 0, false, remote, 50, 0, onWorker},
+		{"ratio unknown, fits neither", 0, false, remote, 100, 0, split},
+		{"ratio 1.1 stays here", 1.1, true, remote, 20, 0, here},
+		{"two workers", 3, true, []ml.DeviceInfo{remote[0], other}, 20, 0, here},
+	} {
+		speed(c.ratio, c.known)
+		gpus, launch := place(c.remote, c.size, c.reclaim, opts)
+		if g := got(gpus); g != c.want && !(c.want == split && g.local == 1 && g.remote >= 1) {
+			t.Errorf("%s: %+v, want %+v", c.name, g, c.want)
+		}
+		if launch.ClusterBoth != nil || launch.ClusterTensor != nil {
+			t.Errorf("%s: both %v tensor %v", c.name, launch.ClusterBoth, launch.ClusterTensor)
+		}
+	}
+
+	// split of a model that fits on neither alone (70 GB against 36 here and
+	// 54 there): the faster machine is filled first; the worker filled first
+	// leaves memory free here, this machine filled first does not
+	speed(3, true)
+	if gpus, _ := place(remote, 70, 0, opts); got(gpus) != split || margin(gpus) == 0 {
+		t.Errorf("faster worker must be filled first: %+v margin %d", got(gpus), margin(gpus))
+	}
+	speed(0, false)
+	if gpus, _ := place(remote, 70, 0, opts); got(gpus) != split || margin(gpus) != 0 {
+		t.Errorf("this machine must be filled first: %+v margin %d", got(gpus), margin(gpus))
+	}
+
+	// memory kept free here counts as taken: a slower worker gets the model,
+	// and a model that stays here keeps the margin
+	save(cluster.Config{KeepFreeHere: 30 * format.GigaByte})
+	speed(0.5, true)
+	if gpus, _ := place(remote, 20, 0, opts); got(gpus) != onWorker {
+		t.Errorf("keep free here, slower worker: %+v", got(gpus))
+	}
+	save(cluster.Config{KeepFreeHere: 10 * format.GigaByte})
+	if gpus, _ := place(remote, 20, 0, opts); got(gpus) != here || margin(gpus) != 10*format.GigaByte {
+		t.Errorf("keep free here, stays here: %+v margin %d", got(gpus), margin(gpus))
+	}
+
+	// explicit rules, policies and options keep their meaning with a faster worker
+	speed(3, true)
+	tensorOn := func(o api.Options) bool { return o.ClusterTensor != nil && *o.ClusterTensor }
+	bothOn := func(o api.Options) bool { return o.ClusterBoth != nil && *o.ClusterBoth }
+	for _, c := range []struct {
+		cfg   cluster.Config
+		size  uint64
+		want  want
+		check func(api.Options) bool
+	}{
+		{cluster.Config{Models: map[string]string{"m": cluster.PlaceHere}}, 20, here, nil},
+		{cluster.Config{Models: map[string]string{"m": cluster.PlaceSplit}}, 20, split, nil},
+		{cluster.Config{Models: map[string]string{"m": cluster.PlaceWorker}}, 20, onWorker, nil},
+		{cluster.Config{Models: map[string]string{"m": cluster.PlaceTensor}}, 20, split, tensorOn},
+		{cluster.Config{Models: map[string]string{"m": cluster.PlaceBoth}}, 20, split, bothOn},
+		{cluster.Config{Policy: cluster.PolicySpread}, 20, split, nil},
+		{cluster.Config{Policy: cluster.PolicyWorkerFirst, WorkerFirstFrom: 30 * format.GigaByte}, 20, here, nil},
+	} {
+		save(c.cfg)
+		gpus, launch := place(remote, c.size, 0, opts)
+		if got(gpus) != c.want || (c.check != nil && !c.check(launch)) {
+			t.Errorf("%+v: %+v, want %+v", c.cfg, got(gpus), c.want)
+		}
+	}
+	save(cluster.Config{})
+	yes, no := true, false
+	o := api.DefaultOptions()
+	o.ClusterSplit = &no
+	if gpus, _ := place(remote, 20, 0, o); got(gpus) != here {
+		t.Errorf("cluster_split=false: %+v", got(gpus))
+	}
+	o.ClusterSplit = &yes
+	if gpus, _ := place(remote, 20, 0, o); got(gpus) != split {
+		t.Errorf("cluster_split=true: %+v", got(gpus))
+	}
+	o = api.DefaultOptions()
+	o.NumGPU = 0
+	if gpus, _ := place(remote, 20, 0, o); got(gpus).remote != 0 {
+		t.Errorf("num_gpu=0: %+v", got(gpus))
+	}
+
+	// a worker build without runners, or with them turned off: as before
+	save(cluster.Config{})
+	speed(3, true)
+	runs = false
+	if gpus, _ := place(remote, 20, 0, opts); got(gpus) != here {
+		t.Errorf("no native runner, fits here: %+v", got(gpus))
+	}
+	speed(0, false)
+	if gpus, _ := place(remote, 50, 0, opts); got(gpus) != split {
+		t.Errorf("no native runner, fits only the worker: %+v", got(gpus))
+	}
+	runs = true
+
+	// over the local network (another port: a reserved RPC server) the file
+	// would have to travel first: here, unless the worker has it already
+	lan := []ml.DeviceInfo{{DeviceID: ml.DeviceID{ID: "192.168.1.14:50060/0", Library: cluster.RemoteLibrary}, Name: "RPC0[192.168.1.14:50060]", TotalMemory: 64 * format.GigaByte, FreeMemory: 60 * format.GigaByte}}
+	speed(3, true)
+	if gpus, _ := place(lan, 20, 0, opts); got(gpus) != here {
+		t.Errorf("local network, file not there: %+v", got(gpus))
+	}
+	hasFile = true
+	if gpus, _ := place(lan, 20, 0, opts); got(gpus) != onWorker {
+		t.Errorf("local network, file there: %+v", got(gpus))
+	}
+	// a model that cannot be here at all goes over the network anyway
+	hasFile = false
+	speed(0, false)
+	if gpus, _ := place(lan, 50, 0, opts); got(gpus) != onWorker {
+		t.Errorf("local network, fits only the worker: %+v", got(gpus))
+	}
+}
+
+func TestWorkerOfEndpoint(t *testing.T) {
+	cfg := &cluster.Config{Workers: []cluster.Worker{{
+		Name: "w", Addr: "10.100.48.2", LocalAddr: "10.100.48.1", Kind: cluster.RouteDirect,
+		LAN: &cluster.Route{Kind: cluster.RouteLAN, Addr: "192.168.1.14", LocalAddr: "192.168.1.10"},
+	}}}
+	for ep, kind := range map[string]string{
+		"10.100.48.2:50052":  cluster.RouteDirect,
+		"10.100.48.2:50061":  cluster.RouteDirect,
+		"192.168.1.14:50052": cluster.RouteLAN,
+		"192.168.1.14:50060": cluster.RouteLAN,
+	} {
+		w, ok := workerOfEndpoint(cfg, ep)
+		if !ok || w.Name != "w" || w.Kind != kind {
+			t.Errorf("%s: %+v %v, want w over %s", ep, w, ok, kind)
+		}
+	}
+	if _, ok := workerOfEndpoint(cfg, "10.0.0.9:50052"); ok {
+		t.Error("an unknown host was taken for the worker")
 	}
 }

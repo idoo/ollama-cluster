@@ -62,7 +62,12 @@ What it does, in order:
   5. limits the worker's ports to this machine with the worker's firewall
      (iptables or nft on Linux, pf on macOS) and, on a Mac, makes sure the
      Application Firewall lets the worker accept connections,
-  6. loads a small model split across both machines as a test.
+  6. loads a small model split across both machines as a test,
+  7. compares the speed of the two machines with the smallest local GGUF
+     model of at most 2.5 GB, as 'ollama cluster bench <model> --only
+     here,worker' does with one short run (skip it with --no-bench), so
+     models without a rule go to the faster machine that has room. Without
+     a suitable model add says so and finishes all the same.
 
 Running it again finishes an interrupted run or confirms that everything is
 set. Applications keep using the same address and port. Undo with
@@ -221,8 +226,10 @@ files; the worker answers, runs the same build, its transport (RDMA or TCP)
 and restarts (Docker, systemd or launchd); other GPU processes and model
 servers on the worker; the firewall rule (iptables, nft or pf) and, on a Mac
 worker, the Application Firewall; macOS Local Network privacy when this Mac
-cannot open connections to the worker; how often a model loaded only here in
-the last 24 hours because the worker was not usable (Docker heads only).
+cannot open connections to the worker; whether this machine and the worker
+were compared in speed in the last 30 days (ollama cluster bench); how often
+a model loaded only here in the last 24 hours because the worker was not
+usable (Docker heads only).
 
 --fix repairs what is safe to repair: it relinks every model to the best
 reachable copy. Nothing else is changed.`,
@@ -253,8 +260,16 @@ asked first when it is loaded (or use --yes). A model that cannot fit here
 alone is not run here. Use it to decide where a model should go: split by
 layers, a model that fits one machine is faster there; tensor parallel
 generates faster than one machine over a link with RDMA and several times
-slower over TCP.`,
+slower over TCP.
+
+With one worker, a run that measures the model warm on this machine alone and
+whole on the worker ("worker only") also compares the two machines: the
+rates are saved next to cluster.json (speeds.json), 'ollama cluster status'
+shows the result, and models without a rule go to the faster machine that
+has room. A small model compares them in under a minute:
+  ollama cluster bench qwen2.5:0.5b --only here,worker`,
 		example: `  ollama cluster bench qwen3.5:122b
+  ollama cluster bench qwen2.5:0.5b --only here,worker
   ollama cluster bench qwen3.5:122b --only split,worker --repeat 5
   ollama cluster bench llama3.1:8b --prompt-tokens 2048 --tokens 256
   ollama cluster bench gpt-oss:120b --only worker --json

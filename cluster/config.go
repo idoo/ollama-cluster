@@ -49,8 +49,9 @@ const (
 	// tensors (ggml_backend_rpc_comm_init).
 	TensorPortOffset = 1000
 
-	// PolicyAuto places a model on remote workers only when it does not fit
-	// on the local GPUs. PolicySpread always splits models across all devices.
+	// PolicyAuto places each model on the faster of this machine and the
+	// worker that has room for it, and splits it only when neither has.
+	// PolicySpread always splits models across all devices.
 	// PolicyWorkerFirst puts models from WorkerFirstFrom up on the worker: the
 	// whole model when it fits there, otherwise the worker is filled first.
 	PolicyAuto        = "auto"
@@ -58,7 +59,7 @@ const (
 	PolicyWorkerFirst = "worker-first"
 
 	// Placements of one model, decided by the policy or a rule in Models.
-	PlaceAuto   = "auto"   // this machine when it fits, else split
+	PlaceAuto   = "auto"   // the whole model on the faster machine with room, else the other, else split
 	PlaceHere   = "here"   // this machine only
 	PlaceSplit  = "split"  // across this machine and the worker
 	PlaceWorker = "worker" // on the worker; split with the worker filled first when it does not fit there

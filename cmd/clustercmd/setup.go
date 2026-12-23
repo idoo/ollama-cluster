@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -163,6 +164,7 @@ type addOptions struct {
 	slotIdle      time.Duration
 	testModel     string
 	noTest        bool
+	noBench       bool
 	pkg           string
 
 	// locationsOnly limits a container update to mounting the locations.
@@ -195,6 +197,7 @@ func addCmd() *cobra.Command {
 	f.DurationVar(&o.slotIdle, "slot-idle", 0, fmt.Sprintf("how long a released extra RPC server is kept (default %s)", cluster.DefaultSlotIdle))
 	f.StringVar(&o.testModel, "test-model", "", "model for the final split test (default: the smallest local model)")
 	f.BoolVar(&o.noTest, "no-test", false, "skip the final split test")
+	f.BoolVar(&o.noBench, "no-bench", false, "skip comparing the speed of the two machines at the end")
 	f.StringVar(&o.pkg, "package", "", "ollama-cluster build for the worker's OS and architecture, a directory or .tgz with bin/ollama and lib/ollama (default: this machine's build when the systems match)")
 	return cmd
 }
@@ -472,8 +475,17 @@ func runAdd(cmd *cobra.Command, target string, o addOptions) error {
 			res.model, humanDuration(res.load), humanBytes(res.local), humanBytes(res.remote), w.Label(), res.answer)
 	}
 
+	compared := false
+	if !o.noBench {
+		compared = compareSpeedsAfterAdd(ctx, m, os.Stdout)
+	}
+
 	fmt.Printf("\nDone in %s. Ollama can now use %s of GPU memory on two machines.\n", humanDuration(time.Since(start)), humanBytes(localMem+remoteMem))
-	fmt.Println("Models that fit here stay here; larger ones are split automatically.")
+	if compared {
+		fmt.Println("Models without a rule go to the faster machine that has room; larger ones are split automatically.")
+	} else {
+		fmt.Println("Models that fit here stay here; larger ones are split automatically.")
+	}
 	fmt.Println("Check:   ollama cluster status")
 	fmt.Println("Undo:    ollama cluster remove")
 	return nil
@@ -1135,12 +1147,13 @@ func sameModel(a, b string) bool {
 	return norm(a) == norm(b) || strings.HasSuffix(norm(a), "/"+norm(b))
 }
 
-// smallestIdleModel picks the smallest generative model that is not loaded,
-// so the test does not reload a model other applications are using.
-func smallestIdleModel(ctx context.Context, a *apiClient) (string, error) {
+// idleModels lists the local models that are not loaded, smallest first, so
+// a test does not reload a model other applications are using. Embedding,
+// reranking and speech models are left out: they cannot generate.
+func idleModels(ctx context.Context, a *apiClient) ([]api.ListModelResponse, error) {
 	var tags api.ListResponse
 	if err := a.do(ctx, http.MethodGet, "/api/tags", nil, &tags); err != nil {
-		return "", err
+		return nil, err
 	}
 	var ps api.ProcessResponse
 	_ = a.do(ctx, http.MethodGet, "/api/ps", nil, &ps)
@@ -1154,11 +1167,96 @@ func smallestIdleModel(ctx context.Context, a *apiClient) (string, error) {
 		return loaded[m.Name] || m.Size == 0 || m.RemoteModel != "" ||
 			strings.Contains(n, "embed") || strings.Contains(n, "rerank") || strings.Contains(n, "whisper")
 	})
+	sort.Slice(models, func(i, j int) bool { return models[i].Size < models[j].Size })
+	return models, nil
+}
+
+// smallestIdleModel picks the smallest generative model that is not loaded.
+func smallestIdleModel(ctx context.Context, a *apiClient) (string, error) {
+	models, err := idleModels(ctx, a)
+	if err != nil {
+		return "", err
+	}
 	if len(models) == 0 {
 		return "", errors.New("no idle local model for the test; pass --test-model or --no-test")
 	}
-	sort.Slice(models, func(i, j int) bool { return models[i].Size < models[j].Size })
 	return models[0].Name, nil
+}
+
+// maxCompareSize is the largest model add compares the machines with: it
+// loads four times, so a small one keeps add short.
+const maxCompareSize = 2_500_000_000 // 2.5 GB, as humanBytes prints it
+
+// compareModel picks the smallest idle model llama-server can run (GGUF,
+// not a BERT-family embedding model) of at most maxCompareSize.
+func compareModel(ctx context.Context, a *apiClient) (string, error) {
+	models, err := idleModels(ctx, a)
+	if err != nil {
+		return "", fmt.Errorf("the local models could not be listed: %w", err)
+	}
+	for _, m := range models {
+		if m.Size > maxCompareSize {
+			break
+		}
+		bert := slices.ContainsFunc(append([]string{m.Details.Family}, m.Details.Families...), func(f string) bool {
+			return strings.Contains(strings.ToLower(f), "bert")
+		})
+		if strings.EqualFold(m.Details.Format, "gguf") && !bert {
+			return m.Name, nil
+		}
+	}
+	return "", fmt.Errorf("no idle local GGUF model of at most %s", humanBytes(maxCompareSize))
+}
+
+// compareSpeedsAfterAdd compares this machine with the worker as
+// 'ollama cluster bench <model> --only here,worker' does, with short
+// settings, so placement by speed works without the user knowing bench. It
+// never fails add; it reports whether the machines were compared.
+func compareSpeedsAfterAdd(ctx context.Context, m *mainOllama, w io.Writer) bool {
+	model := "<model>"
+	skip := func(reason string) bool {
+		fmt.Fprintf(w, "- the two machines were not compared: %s; run ollama cluster bench %s --only here,worker\n", reason, model)
+		return false
+	}
+	if _, err := m.api.version(ctx); err != nil {
+		return skip("Ollama does not answer")
+	}
+	st, err := m.api.status(ctx)
+	if err != nil {
+		return skip("no cluster status (" + firstLine(err.Error()) + ")")
+	}
+	// the benchmark restores the placement rules it finds here
+	m.status = st
+	worker := benchWorkerName(st)
+	if worker == "" {
+		usable := 0
+		for _, c := range st.Workers {
+			if c.Usable {
+				usable++
+			}
+		}
+		return skip(fmt.Sprintf("%d usable workers, the comparison needs exactly one", usable))
+	}
+	name, err := compareModel(ctx, m.api)
+	if err != nil {
+		return skip(err.Error())
+	}
+	model = name
+	fmt.Fprintf(w, "- comparing the speed of the two machines with %s ...\n", model)
+	b := &bencher{api: m.api, model: model, ppTokens: 128, tgTokens: 64, numCtx: 4096}
+	runs, err := runBench(ctx, m, b, []string{modeHere, modeWorker}, 1, io.Discard)
+	if err != nil {
+		return skip(firstLine(err.Error()))
+	}
+	line, err := recordBenchSpeeds(worker, model, runs)
+	if err != nil {
+		return skip(firstLine(err.Error()))
+	}
+	if line == "" {
+		return skip(benchShortfall(runs))
+	}
+	fmt.Fprintf(w, "- %s\n", line)
+	return true
 }
 
 func shellQuote(s string) string {

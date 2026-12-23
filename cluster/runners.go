@@ -195,6 +195,25 @@ func WorkerHasRunners(ctx context.Context, w Worker) bool {
 	return CheckWorker(ctx, w).Status.HasFeature(FeatureRunners)
 }
 
+// WorkerHasBlob reports whether the worker holds the whole blob ref with size
+// bytes, without sending anything; false when it cannot tell within ctx.
+func WorkerHasBlob(ctx context.Context, w Worker, ref string, size int64) bool {
+	ref, err := BlobRef(ref)
+	if err != nil {
+		return false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, runnerHost+"/v1/blobs/"+ref, nil)
+	if err != nil {
+		return false
+	}
+	resp, err := runnerClient(w).Do(req)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return resp.StatusCode == http.StatusOK && resp.ContentLength == size
+}
+
 // EnsureBlob makes sure the worker has the file at path as blob ref,
 // uploading what it lacks. An upload that broke off resumes from what the
 // worker kept when it is called again.

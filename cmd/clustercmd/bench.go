@@ -168,83 +168,28 @@ func benchCmd() *cobra.Command {
 			ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 			defer stop()
 
-			// the worker-first runs use a placement rule for this model only;
-			// the rule it had before comes back at the end
-			if slices.Contains(modes, modeWorker) {
-				cfg := m.config()
-				prev, had := cfg.Models[model]
-				rules := map[string]string{model: cluster.PlaceWorker}
-				for k, v := range cfg.Models {
-					if k != model {
-						rules[k] = v
-					}
-				}
-				cfg.Models = rules
-				if err := m.api.saveConfig(ctx, cfg); err != nil {
-					return fmt.Errorf("setting the worker rule for the benchmark: %w", err)
-				}
-				defer func() {
-					cfg := m.config()
-					delete(cfg.Models, model)
-					if had {
-						cfg.Models[model] = prev
-					}
-					if err := m.api.saveConfig(context.WithoutCancel(ctx), cfg); err != nil {
-						fmt.Fprintf(os.Stderr, "Warning: could not restore the placement rule of %s: %v (ollama cluster policy model %s auto)\n", model, err, model)
-					}
-				}()
-			}
-
 			b := &bencher{api: m.api, model: model, ppTokens: promptTokens, tgTokens: tokens, numCtx: numCtx}
-			var runs []benchRun
-			for _, mode := range modes {
-				for _, cold := range []bool{true, false} {
-					label := map[string]string{modeHere: "this machine", modeSplit: "two machines", modeWorker: "worker first", modeTensor: "tensor parallel"}[mode]
-					n := repeat
-					if cold {
-						label += ", cold"
-						unload(ctx, m.api, model)
-						n = 1
-					} else {
-						label += ", warm"
-					}
-					fmt.Fprintf(progress, "- %s ...\n", label)
-					var r benchRun
-					for i := range n {
-						one := b.once(ctx, mode)
-						if i == 0 {
-							r = one
-						} else if one.err == nil {
-							r.add(one)
-						} else {
-							r.err = one.err
-						}
-						if r.err != nil || ctx.Err() != nil {
-							break
-						}
-					}
-					if mode == modeWorker && r.err == nil && r.local == 0 {
-						label = strings.Replace(label, "worker first", "worker only", 1)
-					}
-					r.label, r.cold = label, cold
-					runs = append(runs, r)
-					if r.err != nil {
-						fmt.Fprintf(progress, "  %v\n", r.err)
-						break
-					}
-				}
-				if ctx.Err() != nil {
-					break
-				}
+			runs, err := runBench(ctx, m, b, modes, repeat, progress)
+			if err != nil {
+				return err
 			}
-			unload(context.WithoutCancel(ctx), m.api, model)
 
 			hw := hardwareLabel(ctx, m)
+			speedNote, err := recordBenchSpeeds(benchWorkerName(m.status), model, runs)
+			if err != nil {
+				speedNote = fmt.Sprintf("Warning: could not save the speed comparison: %v", err)
+			}
 			if asJSON {
+				if speedNote != "" {
+					fmt.Fprintln(os.Stderr, speedNote)
+				}
 				return printJSON(benchJSON(model, hw, m.status.LlamaCpp, promptTokens, tokens, runs))
 			}
 			fmt.Printf("\n%s - %s, llama.cpp %s\n", model, hw, m.status.LlamaCpp)
 			printBench(os.Stdout, promptTokens, tokens, repeat, runs)
+			if speedNote != "" {
+				fmt.Println(speedNote)
+			}
 			return nil
 		},
 	}
@@ -256,6 +201,82 @@ func benchCmd() *cobra.Command {
 	cmd.Flags().StringVar(&only, "only", "", "placements to run, comma separated: here (or local), split, worker, tensor (default: all)")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print the results as JSON on stdout (progress goes to stderr)")
 	return cmd
+}
+
+// runBench measures the model of b in the given placements, cold and warm,
+// and unloads it at the end. The worker-first runs use a placement rule for
+// this model only; the rule it had before (in m.status) comes back at the
+// end. An error means nothing was measured.
+func runBench(ctx context.Context, m *mainOllama, b *bencher, modes []string, repeat int, progress io.Writer) ([]benchRun, error) {
+	model := b.model
+	if slices.Contains(modes, modeWorker) {
+		cfg := m.config()
+		prev, had := cfg.Models[model]
+		rules := map[string]string{model: cluster.PlaceWorker}
+		for k, v := range cfg.Models {
+			if k != model {
+				rules[k] = v
+			}
+		}
+		cfg.Models = rules
+		if err := m.api.saveConfig(ctx, cfg); err != nil {
+			return nil, fmt.Errorf("setting the worker rule for the benchmark: %w", err)
+		}
+		defer func() {
+			cfg := m.config()
+			delete(cfg.Models, model)
+			if had {
+				cfg.Models[model] = prev
+			}
+			if err := m.api.saveConfig(context.WithoutCancel(ctx), cfg); err != nil {
+				fmt.Fprintf(os.Stderr, "Warning: could not restore the placement rule of %s: %v (ollama cluster policy model %s auto)\n", model, err, model)
+			}
+		}()
+	}
+
+	var runs []benchRun
+	for _, mode := range modes {
+		for _, cold := range []bool{true, false} {
+			label := map[string]string{modeHere: "this machine", modeSplit: "two machines", modeWorker: "worker first", modeTensor: "tensor parallel"}[mode]
+			n := repeat
+			if cold {
+				label += ", cold"
+				unload(ctx, m.api, model)
+				n = 1
+			} else {
+				label += ", warm"
+			}
+			fmt.Fprintf(progress, "- %s ...\n", label)
+			var r benchRun
+			for i := range n {
+				one := b.once(ctx, mode)
+				if i == 0 {
+					r = one
+				} else if one.err == nil {
+					r.add(one)
+				} else {
+					r.err = one.err
+				}
+				if r.err != nil || ctx.Err() != nil {
+					break
+				}
+			}
+			if mode == modeWorker && r.err == nil && r.local == 0 {
+				label = strings.Replace(label, "worker first", "worker only", 1)
+			}
+			r.label, r.cold = label, cold
+			runs = append(runs, r)
+			if r.err != nil {
+				fmt.Fprintf(progress, "  %v\n", r.err)
+				break
+			}
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	unload(context.WithoutCancel(ctx), m.api, model)
+	return runs, nil
 }
 
 func unload(ctx context.Context, a *apiClient, model string) {
@@ -502,4 +523,108 @@ func benchJSON(model, hw, llamaCpp string, ppTokens, tokens int, runs []benchRun
 		res.Runs = append(res.Runs, out)
 	}
 	return res
+}
+
+// speedCompareCmd is the bench command that compares this machine with the
+// worker; `ollama cluster status` suggests it while they were never compared.
+const speedCompareCmd = "ollama cluster bench <model> --only here,worker"
+
+// benchWorkerName is the worker a run measured: the only usable one, or ""
+// when there are several and the result could belong to either.
+func benchWorkerName(st *cluster.StatusResponse) string {
+	name := ""
+	for _, c := range st.Workers {
+		if !c.Usable {
+			continue
+		}
+		if name != "" {
+			return ""
+		}
+		name = c.Worker.Name
+	}
+	return name
+}
+
+// benchSpeeds returns the warm rates of the model on this machine alone and
+// whole on the worker ("worker only"), and false unless a run measured both.
+func benchSpeeds(runs []benchRun) (here, there cluster.Speed, ok bool) {
+	var h, w *benchRun
+	for i := range runs {
+		r := &runs[i]
+		if r.cold || r.err != nil || len(r.tg) == 0 {
+			continue
+		}
+		switch {
+		case r.mode == modeHere:
+			h = r
+		case r.mode == modeWorker && r.local == 0 && r.remote > 0:
+			w = r
+		}
+	}
+	if h == nil || w == nil {
+		return here, there, false
+	}
+	speed := func(r *benchRun) cluster.Speed {
+		gen, _ := meanStd(r.tg)
+		prompt, _ := meanStd(r.pp)
+		return cluster.Speed{Gen: gen, Prompt: prompt}
+	}
+	here, there = speed(h), speed(w)
+	return here, there, here.Gen > 0 && there.Gen > 0
+}
+
+// recordBenchSpeeds stores the comparison of this machine with the worker
+// when the runs measured both alone, and returns the line that tells the
+// user ("" when there is nothing to compare).
+func recordBenchSpeeds(worker, model string, runs []benchRun) (string, error) {
+	here, there, ok := benchSpeeds(runs)
+	if !ok || worker == "" {
+		return "", nil
+	}
+	if err := cluster.RecordSpeeds(worker, model, here, there); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("worker %s generates %.1f times as fast as this machine; models without a rule now go to the faster machine that has room", worker, there.Gen/here.Gen), nil
+}
+
+// benchShortfall says why runs gave no comparison of the two machines.
+func benchShortfall(runs []benchRun) string {
+	for _, r := range runs {
+		if r.err != nil {
+			return firstLine(r.err.Error())
+		}
+	}
+	if _, _, ok := benchSpeeds(runs); !ok {
+		return "the model did not run whole on the worker"
+	}
+	return "the worker is not known"
+}
+
+// workerSpeedLine describes how fast the worker is against this machine for
+// `ollama cluster status`.
+func workerSpeedLine(worker string, now time.Time) string {
+	ratio, ok := cluster.WorkerSpeedRatio(worker)
+	cs := cluster.SpeedComparisons(worker)
+	if !ok || len(cs) == 0 {
+		if len(cs) > 0 {
+			return fmt.Sprintf("speed: compared with this machine %s, too long ago to count (%s)", ago(now.Sub(cs[0].Time)), speedCompareCmd)
+		}
+		return fmt.Sprintf("speed: not compared with this machine yet (%s)", speedCompareCmd)
+	}
+	c := cs[0]
+	return fmt.Sprintf("speed: %.1fx this machine (%s: %.0f against %.0f tok/s, %s)", ratio, c.Model, c.There.Gen, c.Here.Gen, ago(now.Sub(c.Time)))
+}
+
+// ago is a rough age: "5 min ago", "2 h ago", "3 days ago".
+func ago(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%d min ago", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%d h ago", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%d days ago", int(d.Hours()/24))
+	}
 }
