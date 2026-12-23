@@ -84,6 +84,13 @@ func selectClusterPlacement(model string, systemInfo ml.SystemInfo, local, remot
 			place = cfg.PolicyPlacement(predictedVRAM)
 		}
 	}
+	if b := opts.ClusterBoth; b != nil {
+		if *b {
+			place = cluster.PlaceBoth
+		} else if place == cluster.PlaceBoth {
+			place = cluster.PlaceAuto
+		}
+	}
 	if place == cluster.PlaceHere {
 		return localOnly("placement rule")
 	}
@@ -92,6 +99,25 @@ func selectClusterPlacement(model string, systemInfo ml.SystemInfo, local, remot
 	localAvailable, _, _ := availableMemoryForLoad(systemInfo, group)
 	capacity := localAvailable + reclaimable
 	capacity -= min(keepFree, capacity)
+
+	if place == cluster.PlaceBoth {
+		selected, launchOpts, reason := selectBothPlacement(group, remote, predictedVRAM, capacity, keepFree, opts)
+		if reason == "" {
+			slog.Info("running the whole model on this machine and on the cluster worker at once", "model", model,
+				"predicted", format.HumanBytes2(predictedVRAM),
+				"local_capacity", format.HumanBytes2(capacity),
+				"worker_available", format.HumanBytes2(selected[len(selected)-1].FreeMemory))
+			logSelectedGPUGroup(append(local, remote...), selected)
+			return selected, launchOpts
+		}
+		// as if the model had no rule: tensor parallelism when it is on and
+		// the request does not forbid it, else the policy
+		place = cfg.PolicyPlacement(predictedVRAM)
+		if cfg.Tensor && (opts.ClusterTensor == nil || *opts.ClusterTensor) {
+			place = cluster.PlaceTensor
+		}
+		slog.Info("model cannot run on both machines at once, placing it as without a rule", "model", model, "reason", reason, "placement", place)
+	}
 
 	if place == cluster.PlaceTensor {
 		// without what unloading would free: the scheduler evicts by the
@@ -130,11 +156,14 @@ func selectClusterPlacement(model string, systemInfo ml.SystemInfo, local, remot
 
 	launchOpts := opts
 	launchOpts.MainGPU = nil
-	// an unknown size goes to the worker too; llama-server fits it there
-	if place == cluster.PlaceWorker && predictedVRAM <= workersFree*clusterLocalFitPercent/100 {
-		slog.Info("placing model on cluster workers", "model", model,
+	// One worker that has room for the whole model runs it itself, in a
+	// llama-server of its own (an unknown size goes there too; llama-server
+	// fits it there). Devices of several workers cannot share one such
+	// process, so that model is split below, through RPC.
+	if place == cluster.PlaceWorker && len(cluster.Endpoints(workers)) == 1 && predictedVRAM <= workersFree*clusterLocalFitPercent/100 {
+		slog.Info("placing model on the cluster worker", "model", model,
 			"predicted", format.HumanBytes2(predictedVRAM),
-			"workers_available", format.HumanBytes2(workersFree))
+			"worker_available", format.HumanBytes2(workersFree))
 		logSelectedGPUGroup(append(local, remote...), workers)
 		return slices.Clone(workers), launchOpts
 	}
@@ -165,6 +194,39 @@ func selectClusterPlacement(model string, systemInfo ml.SystemInfo, local, remot
 		"placement", place)
 	logSelectedGPUGroup(append(local, remote...), selected)
 	return selected, launchOpts
+}
+
+// selectBothPlacement places the whole model on this machine and on one
+// worker at once: the devices of this machine and of the worker, each side
+// loading all of it. It fits here by the test auto uses to keep a model here
+// and there by the test the rule worker uses. It returns why that is not
+// possible.
+func selectBothPlacement(group, remote []ml.DeviceInfo, predictedVRAM, capacity, keepFree uint64, opts api.Options) ([]ml.DeviceInfo, api.Options, string) {
+	var workers []ml.DeviceInfo
+	var workersFree uint64
+	for _, d := range remote {
+		if d.FreeMemory > 0 {
+			workers = append(workers, d)
+			workersFree += d.FreeMemory
+		}
+	}
+	switch n := len(cluster.Endpoints(workers)); {
+	case n == 0:
+		return nil, opts, "no cluster worker has free memory"
+	case n > 1:
+		return nil, opts, fmt.Sprintf("needs one worker, found %d", n)
+	}
+	if predictedVRAM > 0 && predictedVRAM > capacity*clusterLocalFitPercent/100 {
+		return nil, opts, "the model does not fit on this machine"
+	}
+	if predictedVRAM > workersFree*clusterLocalFitPercent/100 {
+		return nil, opts, "the model does not fit on the worker"
+	}
+	launchOpts := opts
+	launchOpts.MainGPU = nil
+	on := true
+	launchOpts.ClusterBoth = &on
+	return append(withFitMargin(group, keepFree), workers...), launchOpts, ""
 }
 
 // tensorSlack is the share of the model, on top of its half, that each
@@ -352,6 +414,20 @@ var workersReady = func(ctx context.Context, endpoints []string) bool {
 	return true
 }
 
+// clusterNative reports whether the worker runs the model itself, in its own
+// llama-server, instead of computing for a llama-server on this machine.
+func clusterNative(runner any) bool {
+	n, ok := runner.(interface{ ClusterNative() bool })
+	return ok && n.ClusterNative()
+}
+
+// clusterBoth reports whether the model runs on this machine and on the
+// worker at once.
+func clusterBoth(runner any) bool {
+	b, ok := runner.(interface{ ClusterBoth() bool })
+	return ok && b.ClusterBoth()
+}
+
 // watchWorkerFallback handles a model the scheduler placed on cluster workers
 // that loaded on this machine only, because no worker took it at the start.
 // Until the model unloads, its workers are checked; once they can take it,
@@ -364,7 +440,9 @@ func (s *Scheduler) watchWorkerFallback(runner *runnerRef, gpus []ml.DeviceInfo)
 	}
 
 	s.workerFallbacksMu.Lock()
-	if len(llm.WorkerSlots(runner.pid)) > 0 {
+	// A model the worker runs itself holds no RPC slot, and it is there; a
+	// model on both machines at once has its own copy here by design.
+	if len(llm.WorkerSlots(runner.pid)) > 0 || clusterNative(runner.llama) || clusterBoth(runner.llama) {
 		delete(s.workerFallbacks, runner.modelKey)
 		s.workerFallbacksMu.Unlock()
 		return

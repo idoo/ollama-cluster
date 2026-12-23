@@ -74,6 +74,23 @@ type WorkerStatus struct {
 	StartedAt time.Time `json:"started_at"`
 	Restarts  int       `json:"restarts,omitempty"`
 	LastError string    `json:"last_error,omitempty"`
+
+	// Runners are the llama-server processes the worker runs itself for
+	// models placed on it. Features names what the worker build can do
+	// beyond RPC slots; an older worker sends none, and the main Ollama
+	// then offloads to it through RPC as before.
+	Runners  []RunnerInfo `json:"runners,omitempty"`
+	Features []string     `json:"features,omitempty"`
+
+	// BlobCacheBytes is the size of the complete model files the worker
+	// keeps for its runners, BlobCacheDir where it keeps them.
+	BlobCacheBytes int64  `json:"blob_cache_bytes,omitempty"`
+	BlobCacheDir   string `json:"blob_cache_dir,omitempty"`
+}
+
+// HasFeature reports whether the worker build lists the feature.
+func (st *WorkerStatus) HasFeature(name string) bool {
+	return st != nil && slices.Contains(st.Features, name)
 }
 
 // SlotStatus is one RPC server of a worker.

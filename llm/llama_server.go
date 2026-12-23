@@ -149,6 +149,9 @@ func llamaServerRepeatLastN(repeatLastN, numCtx int) int {
 // It communicates with llama-server over HTTP.
 type llamaServerRunner struct {
 	port               int
+	baseURL            string                // when set, the address of llama-server instead of 127.0.0.1:port, for a runner not on this machine
+	remote             *cluster.RemoteRunner // the llama-server on a cluster worker; nil for a process on this machine
+	remoteRun          *remoteRun            // what follows the remote runner here: its log copy and lease renewals; nil for a local process
 	cmd                *exec.Cmd
 	done               chan struct{}
 	doneErr            error
@@ -215,6 +218,7 @@ type llamaServerLaunchConfig struct {
 	gpuLibs              []string
 	extraEnvs            map[string]string
 	forceNoMMProjOffload bool
+	native               *cluster.Worker // the worker that runs llama-server itself for this model; nil for a local start
 }
 
 func newLlamaServerHTTPClient() *http.Client {
@@ -235,6 +239,15 @@ func (s *llamaServerRunner) httpClient() *http.Client {
 	return defaultLlamaServerHTTPClient
 }
 
+// url is the address of path on this runner's llama-server. It is the only
+// place that knows the local address, so a runner elsewhere only sets baseURL.
+func (s *llamaServerRunner) url(path string) string {
+	if s.baseURL != "" {
+		return s.baseURL + path
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d%s", s.port, path)
+}
+
 func (s *llamaServerRunner) ModelPath() string {
 	return s.modelPath
 }
@@ -247,10 +260,24 @@ func (s *llamaServerRunner) Pid() int {
 }
 
 func (s *llamaServerRunner) GetPort() int {
+	if s.remote != nil {
+		return 0
+	}
 	return s.port
 }
 
 func (s *llamaServerRunner) HasExited() bool {
+	if s.remote != nil {
+		if s.done == nil {
+			return false
+		}
+		select {
+		case <-s.done:
+			return true
+		default:
+			return false
+		}
+	}
 	return s.cmd != nil && s.cmd.ProcessState != nil && s.cmd.ProcessState.ExitCode() >= 0
 }
 
@@ -399,32 +426,14 @@ func FindLlamaServer() (string, error) {
 	return path, nil
 }
 
-// startLlamaServer spawns the upstream llama-server process with appropriate CLI flags.
-func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.Cmd, port int, err error) {
-	exe, err := FindLlamaServer()
-	if err != nil {
-		return nil, 0, err
-	}
-
-	// Allocate a port
-	port = 0
-	if a, err := net.ResolveTCPAddr("tcp", "localhost:0"); err == nil {
-		var l *net.TCPListener
-		if l, err = net.ListenTCP("tcp", a); err == nil {
-			port = l.Addr().(*net.TCPAddr).Port
-			l.Close()
-		}
-	}
-	if port == 0 {
-		slog.Debug("ResolveTCPAddr failed, using random port")
-		port = rand.Intn(65535-49152) + 49152
-	}
-
+// llamaServerArgs builds the llama-server arguments that depend only on the
+// model and its options, not on the process of this machine: no --port or
+// --host, no RPC workers and no fit targets. A runner started elsewhere gets
+// the same arguments as a local one.
+func llamaServerArgs(launch llamaServerLaunchConfig) []string {
 	// Build CLI flags — minimal set, let llama-server auto-detect the rest
 	params := []string{
 		"--model", launch.modelPath,
-		"--port", strconv.Itoa(port),
-		"--host", "127.0.0.1",
 		"--no-webui",
 		"--offline",
 		"-c", strconv.Itoa(launch.opts.NumCtx * launch.numParallel),
@@ -479,16 +488,59 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 
 	params = appendMainGPUArgs(params, launch.opts)
 
-	var peer *tensorPeer
-	var slots map[string]string
-	if params, peer, slots, err = appendRPCArgs(params, launch); err != nil {
-		return nil, 0, err
+	return appendContextShiftArgs(params, launch.opts, launch.config.ContextShift)
+}
+
+// localLlamaServerArgs adds the arguments of a process on this machine to
+// llamaServerArgs at the places they have always had, so the command line of
+// a local start stays the same: --port and --host right after the model, the
+// RPC workers and fit targets before the context shift arguments, which come
+// last. appendRPCArgs and appendClusterFitArgs see the same arguments before
+// them as they did when one function built the whole line.
+func localLlamaServerArgs(launch llamaServerLaunchConfig, port int) ([]string, *tensorPeer, map[string]string, error) {
+	pure := llamaServerArgs(launch)
+	tail := len(appendContextShiftArgs(nil, launch.opts, launch.config.ContextShift))
+
+	params := make([]string, 0, len(pure)+8)
+	params = append(params, pure[:2]...)
+	params = append(params, "--port", strconv.Itoa(port), "--host", "127.0.0.1")
+	params = append(params, pure[2:len(pure)-tail]...)
+
+	params, peer, slots, err := appendRPCArgs(params, launch)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	if peer == nil {
 		params = appendClusterFitArgs(params, launch)
 	}
+	return append(params, pure[len(pure)-tail:]...), peer, slots, nil
+}
 
-	params = appendContextShiftArgs(params, launch.opts, launch.config.ContextShift)
+// startLlamaServer spawns the upstream llama-server process with appropriate CLI flags.
+func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.Cmd, port int, err error) {
+	exe, err := FindLlamaServer()
+	if err != nil {
+		return nil, 0, err
+	}
+
+	// Allocate a port
+	port = 0
+	if a, err := net.ResolveTCPAddr("tcp", "localhost:0"); err == nil {
+		var l *net.TCPListener
+		if l, err = net.ListenTCP("tcp", a); err == nil {
+			port = l.Addr().(*net.TCPAddr).Port
+			l.Close()
+		}
+	}
+	if port == 0 {
+		slog.Debug("ResolveTCPAddr failed, using random port")
+		port = rand.Intn(65535-49152) + 49152
+	}
+
+	params, peer, slots, err := localLlamaServerArgs(launch, port)
+	if err != nil {
+		return nil, 0, err
+	}
 
 	// Set up library paths for GPU backend discovery
 	cmd = exec.Command(exe, params...)
@@ -1130,6 +1182,9 @@ func NewLlamaServerRunner(
 		return nil, err
 	}
 	config.DraftModelPath = splitModel.draftModelPath
+	if config.ModelName == "" {
+		config.ModelName = f.KV().String("general.name")
+	}
 
 	gpuLibs := ml.LibraryPaths(gpus)
 	status := NewStatusWriter(os.Stderr)
@@ -1162,6 +1217,7 @@ func NewLlamaServerRunner(
 		gpus:         slices.Clone(gpus),
 		gpuLibs:      slices.Clone(gpuLibs),
 		extraEnvs:    cloneStringMap(serverEnvs),
+		native:       nativeWorker(gpus, opts),
 	}
 
 	s := &llamaServerRunner{
@@ -1224,6 +1280,11 @@ func legacyEmbeddingsWereRaw(kv *gguf.Metadata) bool {
 }
 
 func (s *llamaServerRunner) startProcess() error {
+	// A model placed on a native worker runs in the worker's own llama-server;
+	// none of the RPC path (slots, tensor peer) may start for it.
+	if s.launch.native != nil {
+		return s.startRemote()
+	}
 	cmd, port, err := startLlamaServer(s.launch, s.output)
 	if err != nil {
 		return err
@@ -1424,7 +1485,7 @@ func (s *llamaServerRunner) lastLoadActivity() time.Time {
 // getServerStatus checks llama-server's /health endpoint.
 // llama-server returns {"status":"ok"}, {"status":"loading model"}, or {"status":"error"}.
 func (s *llamaServerRunner) getServerStatus(ctx context.Context) (ServerStatus, error) {
-	if s.cmd.ProcessState != nil {
+	if s.cmd != nil && s.cmd.ProcessState != nil {
 		msg := s.lastErrMsg()
 		if s.cmd.ProcessState.ExitCode() == -1 {
 			slog.Warn("llama-server process no longer running", "sys", s.cmd.ProcessState.Sys(), "string", s.cmd.ProcessState)
@@ -1432,7 +1493,7 @@ func (s *llamaServerRunner) getServerStatus(ctx context.Context) (ServerStatus, 
 		return ServerStatusError, fmt.Errorf("llama-server process no longer running: %s %s", ExitStatus(s.cmd.ProcessState.ExitCode()), msg)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/health", s.port), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.url("/health"), nil)
 	if err != nil {
 		return ServerStatusError, fmt.Errorf("error creating health request: %v", err)
 	}
@@ -1460,6 +1521,11 @@ func (s *llamaServerRunner) getServerStatus(ctx context.Context) (ServerStatus, 
 		Error  *struct {
 			Message string `json:"message"`
 		} `json:"error"`
+	}
+	// While a native runner starts, the worker's proxy answers 503 with its
+	// own short error before llama-server listens; that is still loading.
+	if s.remote != nil && resp.StatusCode == http.StatusServiceUnavailable && json.Unmarshal(body, &result) != nil {
+		return ServerStatusLoadingModel, nil
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
 		return ServerStatusError, fmt.Errorf("health unmarshal: %w", err)
@@ -1570,7 +1636,7 @@ func (s *llamaServerRunner) WaitUntilRunning(ctx context.Context) error {
 			return fmt.Errorf("timed out waiting for llama-server to start - %s", msg)
 		}
 
-		if s.cmd.ProcessState != nil {
+		if s.cmd != nil && s.cmd.ProcessState != nil {
 			msg := s.lastErrMsg()
 			return fmt.Errorf("llama-server process no longer running: %s %s", ExitStatus(s.cmd.ProcessState.ExitCode()), msg)
 		}
@@ -1687,7 +1753,7 @@ func (s *llamaServerRunner) schemaGrammar(ctx context.Context, schema json.RawMe
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal grammar request: %v", err)
 	}
-	endpoint := fmt.Sprintf("http://127.0.0.1:%d/completion", s.port)
+	endpoint := s.url("/completion")
 	serverReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return "", fmt.Errorf("error creating grammar request: %v", err)
@@ -1953,7 +2019,7 @@ func (s *llamaServerRunner) Completion(ctx context.Context, req CompletionReques
 		return fmt.Errorf("failed to marshal completion request: %v", err)
 	}
 
-	endpoint := fmt.Sprintf("http://127.0.0.1:%d/completion", s.port)
+	endpoint := s.url("/completion")
 	serverReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, buffer)
 	if err != nil {
 		return fmt.Errorf("error creating completion request: %v", err)
@@ -2178,7 +2244,7 @@ func (s *llamaServerRunner) ApplyChatTemplate(ctx context.Context, req ChatReque
 		return "", fmt.Errorf("failed to marshal chat template request: %v", err)
 	}
 
-	endpoint := fmt.Sprintf("http://127.0.0.1:%d/apply-template", s.port)
+	endpoint := s.url("/apply-template")
 	serverReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return "", fmt.Errorf("error creating chat template request: %v", err)
@@ -2265,7 +2331,7 @@ func (s *llamaServerRunner) Chat(ctx context.Context, req ChatRequest, fn func(C
 		return fmt.Errorf("failed to marshal chat request: %v", err)
 	}
 
-	endpoint := fmt.Sprintf("http://127.0.0.1:%d/v1/chat/completions", s.port)
+	endpoint := s.url("/v1/chat/completions")
 	serverReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, buffer)
 	if err != nil {
 		return fmt.Errorf("error creating chat request: %v", err)
@@ -2723,7 +2789,7 @@ func (s *llamaServerRunner) Embedding(ctx context.Context, input string, media [
 	}
 
 	// Use /v1/embeddings (OAI-compatible) to get tokens_evaluated in the response
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/v1/embeddings", s.port), bytes.NewBuffer(data))
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, s.url("/v1/embeddings"), bytes.NewBuffer(data))
 	if err != nil {
 		return nil, 0, fmt.Errorf("error creating embed request: %w", err)
 	}
@@ -2860,7 +2926,7 @@ func (s *llamaServerRunner) tokenize(ctx context.Context, content any, addSpecia
 		return nil, err
 	}
 
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/tokenize", s.port), bytes.NewBuffer(data))
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, s.url("/tokenize"), bytes.NewBuffer(data))
 	if err != nil {
 		return nil, err
 	}
@@ -2903,7 +2969,7 @@ func (s *llamaServerRunner) Detokenize(ctx context.Context, tokens []int) (strin
 		return "", err
 	}
 
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/detokenize", s.port), bytes.NewBuffer(data))
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, s.url("/detokenize"), bytes.NewBuffer(data))
 	if err != nil {
 		return "", err
 	}
@@ -2939,6 +3005,12 @@ func (s *llamaServerRunner) Close() error {
 }
 
 func (s *llamaServerRunner) stopProcess() error {
+	// The worker frees a native runner's devices itself; there are no RPC
+	// slots of this machine to release.
+	if s.remote != nil {
+		s.stopRemote()
+		return nil
+	}
 	if s.cmd != nil && s.cmd.Process != nil {
 		if s.cmd.ProcessState != nil {
 			return nil
@@ -2974,7 +3046,7 @@ func (s *llamaServerRunner) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo 
 	infos := make([]ml.DeviceInfo, len(s.gpus))
 	for i, gpu := range s.gpus {
 		infos[i] = gpu
-		used := s.vramByDevice[gpu.Name] + tensorShare(s.Pid(), s.vramByDevice)
+		used := s.deviceVRAMLocked(gpu)
 
 		// Our accounting: total minus what we allocated
 		var accountedFree uint64
@@ -3236,8 +3308,23 @@ func (s *llamaServerRunner) VRAMByGPU(id ml.DeviceID) uint64 {
 	// --list-devices stdout, which matches the buffer log prefix.
 	for _, gpu := range s.gpus {
 		if gpu.DeviceID == id {
-			return s.vramByDevice[gpu.Name] + tensorShare(s.Pid(), s.vramByDevice)
+			return s.deviceVRAMLocked(gpu)
 		}
 	}
 	return 0
+}
+
+// deviceVRAMLocked is the memory this runner holds on gpu. A runner on a
+// cluster worker logs the worker's own device names (MTL0), which name no
+// device here, and a native runner uses one Metal device: the whole GPU total
+// is charged to the first worker device, nothing to the others or to this
+// machine.
+func (s *llamaServerRunner) deviceVRAMLocked(gpu ml.DeviceInfo) uint64 {
+	if s.remote != nil {
+		if _, remote := cluster.SplitDevices(s.gpus); len(remote) > 0 && remote[0].DeviceID == gpu.DeviceID {
+			return s.memGPU
+		}
+		return 0
+	}
+	return s.vramByDevice[gpu.Name] + tensorShare(s.Pid(), s.vramByDevice)
 }

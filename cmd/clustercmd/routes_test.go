@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ollama/ollama/cluster"
 )
@@ -448,5 +449,61 @@ func TestRouteInUse(t *testing.T) {
 	old := cluster.Worker{Name: "old", Addr: "192.168.1.20"}
 	if got := routeInUse(old, old); got != "" {
 		t.Errorf("old worker: %q", got)
+	}
+}
+
+func TestRunnerRow(t *testing.T) {
+	c := cluster.WorkerCheck{Usable: true, Status: &cluster.WorkerStatus{}}
+	row, ok := runnerRow(c)
+	if !ok || row.Level != "warn" || row.Value != "worker build has no native runner" ||
+		!strings.Contains(row.Why, "through RPC") || row.Fix != "update Ollama on the worker and start 'ollama cluster worker' again" {
+		t.Fatalf("without the feature: %+v", row)
+	}
+	c.Status = &cluster.WorkerStatus{Features: []string{cluster.FeatureRunners}, BlobCacheBytes: 4_700_000_000, BlobCacheDir: "/Users/x/Library/Caches/ollama-cluster/blobs"}
+	row, ok = runnerRow(c)
+	if want := "native, model cache 4.7 GB in /Users/x/Library/Caches/ollama-cluster/blobs"; !ok || row.Level != "ok" || row.Value != want {
+		t.Fatalf("with the feature: %+v, want %q", row, want)
+	}
+	if _, ok := runnerRow(cluster.WorkerCheck{Status: c.Status}); ok {
+		t.Fatal("a row for an unusable worker")
+	}
+}
+
+func TestRunnerLines(t *testing.T) {
+	now := time.Now()
+	w := cluster.WorkerCheck{Worker: cluster.Worker{Name: "air", Addr: "10.100.48.2"}, Status: &cluster.WorkerStatus{}}
+	if got := runnerLines([]cluster.WorkerCheck{w}, "mini", now); len(got) != 0 {
+		t.Fatalf("no runners: %q", got)
+	}
+	w.Status.Runners = []cluster.RunnerInfo{
+		{Model: "llama3.1:8b", State: cluster.RunnerReady, Head: "mini", LeaseEnd: now.Add(15 * time.Second)},
+		{Model: "qwen3:32b", State: cluster.RunnerStarting, Head: "studio", LeaseEnd: now.Add(-time.Second)},
+	}
+	got := runnerLines([]cluster.WorkerCheck{w}, "mini", now)
+	if len(got) != 2 {
+		t.Fatalf("lines: %q", got)
+	}
+	if !strings.Contains(got[0], "llama3.1:8b") || !strings.HasSuffix(got[0], "ready, lease 15 s") {
+		t.Errorf("own runner: %q", got[0])
+	}
+	if !strings.Contains(got[1], "qwen3:32b") || !strings.HasSuffix(got[1], "starting, lease ran out, other head") {
+		t.Errorf("foreign runner: %q", got[1])
+	}
+}
+
+func TestBothRuleRow(t *testing.T) {
+	cfg := &cluster.Config{Models: map[string]string{"llama3.1:8b": cluster.PlaceBoth, "big": cluster.PlaceWorker}}
+	c := cluster.WorkerCheck{Usable: true, Status: &cluster.WorkerStatus{}}
+	row, ok := bothRuleRow(cfg, c)
+	if !ok || row.Value != "llama3.1:8b: this machine only" || row.Fix != "update Ollama on the worker and start 'ollama cluster worker' again" {
+		t.Fatalf("without the feature: %+v %v", row, ok)
+	}
+	c.Status.Features = []string{cluster.FeatureRunners}
+	if _, ok := bothRuleRow(cfg, c); ok {
+		t.Fatal("a warning for a worker with a native runner")
+	}
+	c.Status.Features = nil
+	if _, ok := bothRuleRow(&cluster.Config{}, c); ok {
+		t.Fatal("a warning without a rule both")
 	}
 }

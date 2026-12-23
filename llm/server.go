@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ollama/ollama/api"
+	"github.com/ollama/ollama/cluster"
 	"github.com/ollama/ollama/envconfig"
 	"github.com/ollama/ollama/format"
 	"github.com/ollama/ollama/fs/gguf"
@@ -84,6 +85,9 @@ type LlamaServerConfig struct {
 	ManifestDigest       string
 	DraftModelPath       string
 	DraftModelShardPaths []string
+	// ModelName is the name the model was pulled as, shown where a runner
+	// outside this process (a cluster worker) lists it.
+	ModelName string
 }
 
 // IsLlamaCPP reports whether the server is backed by the llama.cpp
@@ -115,6 +119,15 @@ func NewLlamaServer(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelPath st
 	}
 
 	kvct := strings.ToLower(envconfig.KvCacheType())
+	// a model on both machines runs whole here and whole on the worker
+	if opts.ClusterBoth != nil && *opts.ClusterBoth {
+		local, remote := cluster.SplitDevices(gpus)
+		if len(local) > 0 && len(cluster.Endpoints(remote)) == 1 {
+			return newBothServer(gpus, modelPath, f, adapters, projectors, opts, numParallel, kvct, config)
+		}
+		slog.Warn("model placed on both machines needs devices of this machine and of one cluster worker; starting it as placed", "model", modelPath)
+		opts.ClusterBoth = nil
+	}
 	return NewLlamaServerRunner(gpus, modelPath, f, adapters, projectors, opts, numParallel, kvct, config)
 }
 

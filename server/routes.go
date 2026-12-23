@@ -2980,6 +2980,7 @@ func llamaServerConfigForModel(m *Model) llm.LlamaServerConfig {
 		ManifestDigest:       m.Digest,
 		DraftModelPath:       m.DraftPath,
 		DraftModelShardPaths: slices.Clone(m.DraftShardPaths),
+		ModelName:            m.ShortName,
 	}
 }
 

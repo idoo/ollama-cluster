@@ -88,7 +88,7 @@ func policyCmd() *cobra.Command {
 	}
 
 	model := &cobra.Command{
-		Use:   "model <name> here|split|worker|tensor|auto",
+		Use:   "model <name> here|split|worker|tensor|both|auto",
 		Short: "Fix where one model goes (auto removes the rule)",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -98,7 +98,7 @@ func policyCmd() *cobra.Command {
 			}
 			name, place := args[0], args[1]
 			if !cluster.ValidPlacement(place) {
-				return fmt.Errorf("placement must be %s, %s, %s, %s or %s", cluster.PlaceHere, cluster.PlaceSplit, cluster.PlaceWorker, cluster.PlaceTensor, cluster.PlaceAuto)
+				return fmt.Errorf("placement must be %s, %s, %s, %s, %s or %s", cluster.PlaceHere, cluster.PlaceSplit, cluster.PlaceWorker, cluster.PlaceTensor, cluster.PlaceBoth, cluster.PlaceAuto)
 			}
 			cfg := m.config()
 			models := make(map[string]string, len(cfg.Models)+1)
@@ -208,6 +208,9 @@ func printPolicy(c *cluster.Config) {
 	}
 }
 
+// bothText says what the rule both gives, and what it does not.
+const bothText = "the whole model on both machines at once; requests that arrive together are shared between them, so several requests finish sooner than on one machine; one request alone is not faster"
+
 func placementText(p string) string {
 	switch p {
 	case cluster.PlaceHere:
@@ -218,6 +221,8 @@ func placementText(p string) string {
 		return "worker: on the worker, split with the worker filled first when too large"
 	case cluster.PlaceTensor:
 		return "tensor: tensor parallel across both machines, else as the policy says"
+	case cluster.PlaceBoth:
+		return "both: " + bothText
 	}
 	return p
 }

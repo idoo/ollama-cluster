@@ -63,6 +63,10 @@ const (
 	PlaceSplit  = "split"  // across this machine and the worker
 	PlaceWorker = "worker" // on the worker; split with the worker filled first when it does not fit there
 	PlaceTensor = "tensor" // across this machine and the worker with tensor parallelism, else as the policy says
+	// PlaceBoth runs the whole model on this machine and on the worker at
+	// once, each request on the one that will finish it sooner; else as the
+	// policy says.
+	PlaceBoth = "both"
 )
 
 // Kinds of route between this machine and a worker, best first.
@@ -394,7 +398,7 @@ func (c *Config) ActiveWorkers() []Worker {
 // ValidPlacement reports whether p is a placement of a model.
 func ValidPlacement(p string) bool {
 	switch p {
-	case PlaceAuto, PlaceHere, PlaceSplit, PlaceWorker, PlaceTensor:
+	case PlaceAuto, PlaceHere, PlaceSplit, PlaceWorker, PlaceTensor, PlaceBoth:
 		return true
 	}
 	return false
@@ -417,7 +421,7 @@ func (c *Config) Validate() error {
 	}
 	for m, p := range c.Models {
 		if !ValidPlacement(p) {
-			return fmt.Errorf("model %s: placement must be %s, %s, %s, %s or %s", m, PlaceAuto, PlaceHere, PlaceSplit, PlaceWorker, PlaceTensor)
+			return fmt.Errorf("model %s: placement must be %s, %s, %s, %s, %s or %s", m, PlaceAuto, PlaceHere, PlaceSplit, PlaceWorker, PlaceTensor, PlaceBoth)
 		}
 	}
 	return nil

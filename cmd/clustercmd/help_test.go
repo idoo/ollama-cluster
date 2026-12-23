@@ -140,6 +140,33 @@ func TestPSColumns(t *testing.T) {
 	}
 }
 
+func TestPlacementNative(t *testing.T) {
+	st := &cluster.StatusResponse{
+		Workers: []cluster.WorkerCheck{{Worker: cluster.Worker{Name: "air", Addr: "10.100.48.2"}}},
+	}
+	l := cluster.LoadedModel{Devices: []cluster.DeviceMemory{{Name: "RPC0[10.100.48.2:50052]", Remote: true, Size: 9_700_000_000}}}
+	if got := placement(st, l); got != "worker: air 9.7 GB" {
+		t.Errorf("through RPC: %s", got)
+	}
+	l.Native = true
+	if got := placement(st, l); got != "worker (native): air 9.7 GB" {
+		t.Errorf("native: %s", got)
+	}
+}
+
+func TestPlacementBoth(t *testing.T) {
+	st := &cluster.StatusResponse{
+		Workers: []cluster.WorkerCheck{{Worker: cluster.Worker{Name: "air", Addr: "10.100.48.2"}}},
+	}
+	l := cluster.LoadedModel{Both: true, Devices: []cluster.DeviceMemory{
+		{Name: "Metal", Size: 9_500_000_000},
+		{Name: "RPC0[10.100.48.2:50052]", Remote: true, Size: 9_700_000_000},
+	}}
+	if got := placement(st, l); got != "both: here 9.5 GB + air 9.7 GB" {
+		t.Errorf("both: %s", got)
+	}
+}
+
 func TestBenchModes(t *testing.T) {
 	for in, want := range map[string]string{"": "here,split,worker,tensor", "worker,local": "here,worker", "tensor,here": "here,tensor", "split": "split", "split,split": "split"} {
 		got, err := benchModes(in)

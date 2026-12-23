@@ -53,6 +53,12 @@ type LoadedModel struct {
 	Tensor bool `json:"tensor,omitempty"`
 	// WorkerSlots are the RPC endpoints of the worker slots the model uses.
 	WorkerSlots []string `json:"worker_slots,omitempty"`
+	// Native is set when a worker runs the model itself, in its own
+	// llama-server, instead of computing for the one on this machine.
+	Native bool `json:"native,omitempty"`
+	// Both is set when the whole model runs on this machine and on a worker
+	// at once, each request on the one that finishes it sooner.
+	Both bool `json:"both,omitempty"`
 	// FellBack is set when the model was placed on cluster workers but no
 	// worker took it at the start, so it runs on this machine only.
 	FellBack bool `json:"fell_back,omitempty"`

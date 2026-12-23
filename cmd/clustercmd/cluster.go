@@ -96,6 +96,8 @@ func workerCmd() *cobra.Command {
 	cmd.Flags().IntVar(&opts.Threads, "threads", 0, "CPU threads of the RPC server")
 	cmd.Flags().IntVar(&opts.MaxSlots, "max-slots", cluster.DefaultMaxSlots, "RPC servers at most, one model each")
 	cmd.Flags().DurationVar(&opts.SlotIdle, "slot-idle", cluster.DefaultSlotIdle, "how long a released extra RPC server is kept")
+	cmd.Flags().StringVar(&opts.BlobDir, "blob-dir", "", "directory of the model files of native runners (default <user cache dir>/ollama-cluster/blobs)")
+	cmd.Flags().Uint64Var(&opts.BlobKeepFree, "blob-keep-free", 10<<30, "bytes of disk the model file cache leaves free, evicting unused files")
 	return cmd
 }
 

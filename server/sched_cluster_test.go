@@ -133,9 +133,105 @@ func TestSelectClusterPlacementPolicy(t *testing.T) {
 	}
 }
 
+// A model with the rule worker that fits there goes to one worker alone,
+// which runs it itself; across two workers no single process can hold it,
+// so it is split through RPC as before.
+func TestSelectClusterPlacementNativeOneWorker(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "cluster.json")
+	t.Setenv("OLLAMA_CLUSTER_CONFIG", cfgPath)
+	cfg := cluster.Config{Models: map[string]string{"tiny": cluster.PlaceWorker}}
+	if err := cfg.SaveFile(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	sys := ml.SystemInfo{TotalMemory: 128 * format.GigaByte, FreeMemory: 100 * format.GigaByte}
+	local := []ml.DeviceInfo{{DeviceID: ml.DeviceID{ID: "0", Library: "CUDA"}, Name: "CUDA0", Integrated: true, TotalMemory: 120 * format.GigaByte, FreeMemory: 100 * format.GigaByte}}
+	a := ml.DeviceInfo{DeviceID: ml.DeviceID{ID: "10.100.48.2:50052/0", Library: cluster.RemoteLibrary}, Name: "RPC0[10.100.48.2:50052]", TotalMemory: 64 * format.GigaByte, FreeMemory: 60 * format.GigaByte}
+	b := ml.DeviceInfo{DeviceID: ml.DeviceID{ID: "10.100.49.2:50052/0", Library: cluster.RemoteLibrary}, Name: "RPC0[10.100.49.2:50052]", TotalMemory: 64 * format.GigaByte, FreeMemory: 60 * format.GigaByte}
+	opts := api.DefaultOptions()
+
+	gpus, _ := selectClusterPlacement("tiny", sys, local, []ml.DeviceInfo{a}, 10*format.GigaByte, 0, opts)
+	if l, r := cluster.SplitDevices(gpus); len(l) != 0 || len(r) != 1 {
+		t.Fatalf("one worker: %d local, %d remote, want only the worker", len(l), len(r))
+	}
+	gpus, _ = selectClusterPlacement("tiny", sys, local, []ml.DeviceInfo{a, b}, 10*format.GigaByte, 0, opts)
+	if l, r := cluster.SplitDevices(gpus); len(l) != 1 || len(r) != 2 {
+		t.Fatalf("two workers: %d local, %d remote, want the split of today", len(l), len(r))
+	}
+}
+
+// nativeLlm is a runner the worker runs itself.
+type nativeLlm struct{ *mockLlm }
+
+func (nativeLlm) ClusterNative() bool { return true }
+
+func TestWatchWorkerFallbackNative(t *testing.T) {
+	worker := ml.DeviceInfo{DeviceID: ml.DeviceID{ID: "10.100.48.2:50052/0", Library: cluster.RemoteLibrary}}
+	s := &Scheduler{}
+	opts := api.DefaultOptions()
+	r := &runnerRef{llama: nativeLlm{&mockLlm{}}, pid: -1, modelKey: "big", Options: &opts}
+	s.watchWorkerFallback(r, []ml.DeviceInfo{worker})
+	if r.fellBack || r.stopWatch != nil {
+		t.Fatal("a model the worker runs itself was taken for a fallback")
+	}
+}
+
 func countRemoteDevices(gpus []ml.DeviceInfo) int {
 	_, r := cluster.SplitDevices(gpus)
 	return len(r)
+}
+
+func TestSelectClusterPlacementBoth(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "cluster.json")
+	t.Setenv("OLLAMA_CLUSTER_CONFIG", cfgPath)
+	cfg := cluster.Config{Models: map[string]string{"m": cluster.PlaceBoth}}
+	if err := cfg.SaveFile(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	sys := ml.SystemInfo{TotalMemory: 128 * format.GigaByte, FreeMemory: 100 * format.GigaByte}
+	local := []ml.DeviceInfo{{DeviceID: ml.DeviceID{ID: "0", Library: "CUDA"}, Name: "CUDA0", Integrated: true, TotalMemory: 120 * format.GigaByte, FreeMemory: 100 * format.GigaByte}}
+	a := ml.DeviceInfo{DeviceID: ml.DeviceID{ID: "10.100.48.2:50052/0", Library: cluster.RemoteLibrary}, Name: "RPC0[10.100.48.2:50052]", TotalMemory: 64 * format.GigaByte, FreeMemory: 60 * format.GigaByte}
+	b := ml.DeviceInfo{DeviceID: ml.DeviceID{ID: "10.100.49.2:50052/0", Library: cluster.RemoteLibrary}, Name: "RPC0[10.100.49.2:50052]", TotalMemory: 64 * format.GigaByte, FreeMemory: 60 * format.GigaByte}
+	both := func(o api.Options) bool { return o.ClusterBoth != nil && *o.ClusterBoth }
+
+	gpus, launch := selectClusterPlacement("m", sys, local, []ml.DeviceInfo{a}, 20*format.GigaByte, 0, api.DefaultOptions())
+	if l, r := cluster.SplitDevices(gpus); len(l) != 1 || len(r) != 1 || !both(launch) {
+		t.Fatalf("fits on both: %d local, %d remote, both %v", len(l), len(r), both(launch))
+	}
+	// does not fit on the worker: as auto, it fits here
+	if gpus, launch = selectClusterPlacement("m", sys, local, []ml.DeviceInfo{a}, 70*format.GigaByte, 0, api.DefaultOptions()); len(gpus) != 1 || countRemoteDevices(gpus) != 0 || both(launch) {
+		t.Fatalf("too large for the worker: %v %v", gpus, both(launch))
+	}
+	// does not fit here: as auto, split
+	if gpus, launch = selectClusterPlacement("m", sys, local, []ml.DeviceInfo{a}, 140*format.GigaByte, 0, api.DefaultOptions()); countRemoteDevices(gpus) != 1 || len(gpus) != 2 || both(launch) {
+		t.Fatalf("too large here: %v %v", gpus, both(launch))
+	}
+	// two workers: as auto, it fits here
+	if gpus, launch = selectClusterPlacement("m", sys, local, []ml.DeviceInfo{a, b}, 20*format.GigaByte, 0, api.DefaultOptions()); countRemoteDevices(gpus) != 0 || both(launch) {
+		t.Fatalf("two workers: %v %v", gpus, both(launch))
+	}
+	// the request forbids it: as auto
+	no := false
+	opts := api.DefaultOptions()
+	opts.ClusterBoth = &no
+	if gpus, launch = selectClusterPlacement("m", sys, local, []ml.DeviceInfo{a}, 20*format.GigaByte, 0, opts); countRemoteDevices(gpus) != 0 || both(launch) {
+		t.Fatalf("cluster_both=false: %v %v", gpus, both(launch))
+	}
+}
+
+// bothLlm is a runner that holds the model on both machines at once.
+type bothLlm struct{ *mockLlm }
+
+func (bothLlm) ClusterBoth() bool { return true }
+
+func TestWatchWorkerFallbackBoth(t *testing.T) {
+	worker := ml.DeviceInfo{DeviceID: ml.DeviceID{ID: "10.100.48.2:50052/0", Library: cluster.RemoteLibrary}}
+	local := ml.DeviceInfo{DeviceID: ml.DeviceID{ID: "0", Library: "CUDA"}}
+	opts := api.DefaultOptions()
+	r := &runnerRef{llama: bothLlm{&mockLlm{}}, pid: -1, modelKey: "m", Options: &opts}
+	(&Scheduler{}).watchWorkerFallback(r, []ml.DeviceInfo{local, worker})
+	if r.fellBack || r.stopWatch != nil {
+		t.Fatal("a model on both machines was taken for a fallback")
+	}
 }
 
 func TestWithFitMarginSharesAcrossDevices(t *testing.T) {

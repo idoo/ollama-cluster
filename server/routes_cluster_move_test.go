@@ -21,6 +21,8 @@ import (
 func TestClusterMove(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	// the configuration is saved below: never into the file the environment names
+	t.Setenv("OLLAMA_CLUSTER_CONFIG", "")
 	loc := t.TempDir()
 	if err := (&cluster.Config{Locations: []cluster.Location{{Path: loc}}}).Save(); err != nil {
 		t.Fatal(err)

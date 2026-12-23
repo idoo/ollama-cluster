@@ -1502,6 +1502,9 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 	if optsNew.ClusterTensor == nil {
 		optsNew.ClusterTensor = optsExisting.ClusterTensor
 	}
+	if optsNew.ClusterBoth == nil {
+		optsNew.ClusterBoth = optsExisting.ClusterBoth
+	}
 	if optsNew.NumGPU < 0 {
 		optsExisting.NumGPU = -1
 		optsNew.NumGPU = -1

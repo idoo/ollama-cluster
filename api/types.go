@@ -729,6 +729,11 @@ type Runner struct {
 	// across this machine and the cluster worker. Unset follows the cluster
 	// policy.
 	ClusterTensor *bool `json:"cluster_tensor,omitempty"`
+
+	// ClusterBoth forces (true) or forbids (false) running the whole model
+	// on this machine and on the cluster worker at once, each request going
+	// to the side that finishes it sooner. Unset follows the cluster policy.
+	ClusterBoth *bool `json:"cluster_both,omitempty"`
 }
 
 // SystemOneRequest is the request passed to [Client.SystemOne]. It asks a

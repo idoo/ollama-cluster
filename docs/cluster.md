@@ -11,6 +11,7 @@ The same commands also keep GGUF models from Hugging Face as plain repository co
 - The worker is `ollama cluster worker`: it runs `ggml-rpc-server` from the Ollama build, listens only on the addresses of its routes (the direct-cable address, and the local network address when it was added with `--allow-lan`), and reports its state (version, llama.cpp build, devices, free memory, connected clients, transport, the addresses it listens on) on a status port.
 - A worker has one or two routes: a direct cable (with RDMA where both ends have it) and, with `--allow-lan`, the local network. Before every load the routes are tried best first, the cable before the local network, and the model uses the first one that answers. A loaded model stays on the route it started on.
 - Ollama sees each worker device as an extra GPU with library `RPC` (`RPC0[10.100.48.2:50052]`). The scheduler adds `--rpc` only to runners placed on a worker.
+- A model that goes to the worker as a whole does not use RPC: the worker starts `llama-server` itself and this machine sends it the requests through the worker's status port, so only text crosses the link. See [A model that runs on the worker itself](#a-model-that-runs-on-the-worker-itself).
 - **Ollama never depends on the second machine.** Before every load the worker is checked; a worker that is down, runs another build or already holds a model is skipped and the model loads on this machine. The check is repeated right before llama-server starts. A model that was placed with the worker but loaded here only because the worker failed that last check is not left here until it unloads: Ollama checks the worker again (after 30 s, doubling with each such fallback of the model in a row, up to 30 min) and, once it is back with a free slot, reloads the model on its next request so it is placed again. `ollama cluster status` and the `/cluster` page mark such a model.
 - Policy `auto` (default): a worker is used only when the model does not fit here, counting memory that unloading other models would free. Policy `spread` (or `OLLAMA_SCHED_SPREAD=1`) splits every model. Policy `worker-first` sends models from a given size to the worker first. Memory can be kept free on the first machine, and single models can have their own rule; see [Where models go](#where-models-go). A request can force a split or the first machine with the option `cluster_split: true|false`.
 - The RPC server serves one client at a time, so one worker holds one split model. Other models load on the first machine meanwhile.
@@ -252,6 +253,37 @@ What the rows say:
 
 The worker of this run was started by hand, because the Mac accepts no SSH: see [A worker without SSH](#a-worker-without-ssh).
 
+### Measured between two Macs over a Thunderbolt cable
+
+The same two Macs, a Thunderbolt cable between them (link 40 Gb/s: the M1 Max has Thunderbolt 4), self-assigned addresses on the Thunderbolt Bridge of both. The head was busier than in the run above (load average 25-37, other model servers on its GPU). Ping from the head: 0.50 ms on average over Thunderbolt, 1.0-1.5 ms over the USB 2.0 pair of the same cable, 15-39 ms over Wi-Fi. Greedy decoding, 256 tokens, `num_ctx` 4096, through `/api/generate`:
+
+| Model | Placement | Route | Load | Generation |
+|---|---|---|---:|---:|
+| llama3.1:8b | whole model on the worker, RPC | Thunderbolt | 13 s | 31.6-51.9 tok/s |
+| llama3.1:8b | split by layers | Thunderbolt | 3 s | 15.6-23.3 tok/s |
+| llama3.1:8b | tensor parallel | Thunderbolt | 17 s | 1.4-1.9 tok/s |
+| qwen2.5:0.5b | whole model on the worker, RPC | Thunderbolt | 2 s | 30.3-44.9 tok/s |
+| llama3.1:8b | whole model on the worker, RPC | USB 2.0 pair of the cable | 110 s | 23.0-29.8 tok/s |
+| llama3.1:8b | the same with `LLAMA_ARG_BACKEND_SAMPLING=1` | USB 2.0 pair of the cable | 117 s | 29.3-46.8 tok/s |
+| llama3.1:8b | the same with `LLAMA_ARG_BACKEND_SAMPLING=1` | Thunderbolt | 3 s | 35.3-36.7 tok/s |
+
+On one Mac, with the worker on 127.0.0.1 of the M1 Max (what the RPC path costs with no link at all):
+
+| Model | Placement | Load | Generation |
+|---|---|---:|---:|
+| qwen2.5:0.5b | runner of its own on the worker | 0.5 s | 142-208 tok/s |
+| qwen2.5:0.5b | whole model on the worker, RPC (`OLLAMA_CLUSTER_NATIVE=0`) | 1 s | 76-77 tok/s |
+| qwen2.5:0.5b | runner of its own, 4 requests at once (`OLLAMA_NUM_PARALLEL=4`) | | 548 tok/s in total |
+| llama3.1:8b | runner of its own on the worker | 15 s the first time | 36.0-36.5 tok/s |
+| llama3.1:8b | llama-server started by hand, no cluster | | 30.9-35.8 tok/s |
+
+What the rows say:
+
+- The Thunderbolt cable loads a model ten times faster than the USB 2.0 one (4.9 GB in 13 s against 128 s). Generation through RPC gains much less: the cable was not what held it back.
+- Through RPC every token costs a round trip to the main machine and the full table of token probabilities coming back (0.5 MB per token for llama3.1:8b, 0.6 MB for qwen2.5:0.5b, counted on the wire). `--backend-sampling` of llama-server leaves the choice of the token on the worker: over USB 2.0 that gave 29-47 tok/s against 23-30, over Thunderbolt nothing.
+- A runner of its own on the worker has none of these costs: on one Mac it was 2-3 times faster than RPC to the same Mac, and as fast as a llama-server started by hand. The file of the model is sent the first time only.
+- Tensor parallelism is slower over Thunderbolt than it was over USB 2.0 with a less busy head: its cost is the waiting, not the bandwidth.
+
 ## Mixed pairs and other Linux machines
 
 The worker must run the same build as the head, built for its own OS and architecture. When both machines have the same OS and architecture, `add` copies this machine's build (or the cluster image). Otherwise build the worker's package and pass it with `--package` (a directory or a `.tgz` with `bin/ollama` and `lib/ollama`):
@@ -308,15 +340,36 @@ The worker process gets one `--addr` per route, best first: `ollama cluster work
 | `policy set worker-first --from 30` | models of 30 GB and more go to the worker: the whole model when it fits there (nothing of it here), otherwise split with the worker filled first; smaller models stay here |
 | `policy set <any> --keep-free-here 40` | 40 GB of this machine stay free for other software: a model that does not fit in the rest is split, and the split leaves those 40 GB free |
 | `policy tensor on` | every model without a rule of its own runs with tensor parallelism across both machines (see below); `off` goes back to the policy |
-| `policy model <name> here\|split\|worker\|tensor` | a rule for one model that wins over the policy and over `policy tensor`; `auto` removes it |
+| `policy model <name> here\|split\|worker\|tensor\|both` | a rule for one model that wins over the policy and over `policy tensor`; `auto` removes it |
 
-How it reaches llama-server: a model placed only on the worker starts with `--device RPC0[...]`; memory kept free here is passed as a per-device `--fit-target`. llama-server lists worker devices first and fits layers from the last device, so this machine is filled up to its target and the worker takes the rest. The worker serves several models at once (see [Several models on the worker](#several-models-on-the-worker)); when all its slots hold a model, a model that would go there loads here as under `auto`. `ollama cluster ps` and the `/cluster` page show `worker` for a model with nothing on this machine.
+How it reaches llama-server: a model placed only on the worker runs there on a llama-server of its own (next section); when the worker's build cannot do that, it starts here with `--device RPC0[...]`. For a split model, memory kept free here is passed as a per-device `--fit-target`. llama-server lists worker devices first and fits layers from the last device, so this machine is filled up to its target and the worker takes the rest. The worker serves several models at once (see [Several models on the worker](#several-models-on-the-worker)); when all its RPC slots hold a model, a model that would be split with it loads here as under `auto`. `ollama cluster ps` and the `/cluster` page show `worker (native)` for a model the worker runs itself and `worker` for one that runs here with all its layers on the worker.
+
+### A model that runs on the worker itself
+
+A model that goes to one worker as a whole (the rule `worker` or the policy `worker-first`, and the model fits in the worker's free memory) is not offloaded through RPC. The worker starts `llama-server` for it, and this machine sends every request to that server through the worker's status port. Only the text of the request and of the answer crosses the link, so the model runs at the speed of the worker alone, over a cable and over Wi-Fi alike. Over RPC the same placement pays for every token: this machine builds the graph, waits for the worker and fetches the result ([measured](#measured-between-two-macs-over-a-thunderbolt-cable)).
+
+- **The model file** is sent once: `PUT /v1/blobs/sha256-...` on the status port, resumable and checked against its digest, into the worker's cache (`~/Library/Caches/ollama-cluster/blobs` on a Mac, `~/.cache/ollama-cluster/blobs` on Linux; `ollama cluster worker --blob-dir <dir>`). The next load starts from the worker's disk. Before a file is accepted the worker keeps 10 GiB of its disk free (`--blob-keep-free <bytes>`): it removes the least recently used files that no runner uses, and refuses the file when that is not enough. A projector, a draft model and adapters travel the same way.
+- **The route** is chosen at every request, the cable first. Unplug the cable and the next request goes over the local network to the same loaded model; nothing is loaded again. A request that was running when the link went away fails, as it does when a local llama-server dies.
+- **The lease.** The main Ollama renews a lease on the runner every 5 s. The worker stops a runner whose lease ran out (the main machine is off, or it had no route for 20 s) and so frees its memory. Unloading the model stops the runner at once.
+- **What the worker accepts.** The status port is as open as the RPC port: whoever reaches it can start a runner. So the worker takes model files only by their SHA-256, binds the runner to 127.0.0.1 and passes on only the llama-server options of a fixed list (context, slots, cache types, batch sizes, templates, speculative decoding). An option that names a file or an address on the worker is refused.
+- **Where it shows.** `ollama cluster ps` prints `worker (native): <name> <size>`. `ollama cluster status` has a section "Runners on workers" with the model, its state and the lease. `ollama cluster doctor` has a row `Runner`: `native, model cache <size> in <dir>`, or a warning for a worker whose build has no runner. Such a worker gets its models through RPC as before.
+- `OLLAMA_CLUSTER_NATIVE=0` in the environment of the main Ollama turns it off: models placed on the worker go through RPC.
+
+A model that does not fit on the worker is split as before, the worker filled first.
+
+### The same model on both machines
+
+The rule `both` (`ollama cluster policy model <name> both`, or `"cluster_both": true` in the options of a request) loads the whole model twice: on this machine and, as a runner of its own, on the worker. Each request goes to the machine that will finish it sooner: the faster one while it has a free slot, the other one when the request would have to wait for a slot there. Each side has the slots of `OLLAMA_NUM_PARALLEL`, so twice as many requests run at once.
+
+It makes several requests that arrive together finish sooner than on one machine: agents that ask in parallel, a batch, one job cut into parts that are sent at once. One request alone runs on the faster machine and is not faster for the second one. No way was found to make one request faster with two machines over a link without RDMA: split by layers, the machines take turns; tensor parallelism waits for the link twice per layer; a draft model on the second machine loses to the same draft next to the model.
+
+It applies with one worker, when the model fits here and fits in the worker's free memory; otherwise the model is placed as without the rule. When the worker side fails to start or goes away, the model keeps answering from this machine and the worker side is started again in the background (after 30 s, then at doubling intervals up to 5 min). `ollama cluster ps` prints `both: here <size> + <name> <size>`.
 
 ### Tensor parallelism
 
 Split by layers, the two machines compute one after the other, so a split model is slower than the same model on one machine. With tensor parallelism (llama.cpp `-sm tensor` over RPC, from llama.cpp b11521) both machines compute every layer, each with half of the weights, and exchange partial results directly; over a link with RDMA generation gets faster than on one machine, also for models that fit here. Turn it on for all models with `ollama cluster policy tensor on`, or for one model with `ollama cluster policy model <name> tensor`; a request can force or forbid it with `"cluster_tensor": true` or `false` in its options.
 
-It needs RDMA. The machines exchange partial results many times per token, and over TCP each exchange waits for the network: between two Macs llama3.1:8b generated 2.7 tok/s over a USB-C cable (26-29 with the whole model on the worker) and qwen2.5:0.5b 1.0 tok/s over Wi-Fi ([measured](#measured-between-two-macs-over-a-usb-c-cable)). `ollama cluster doctor` warns when tensor parallelism is on and the link to the worker has no RDMA.
+It needs RDMA. The machines exchange partial results twice per layer and token (65 times per token for llama3.1:8b), and over TCP each exchange waits for the network. Between two Macs llama3.1:8b generated 2.7 tok/s over a USB 2.0 cable and 1.4-1.9 tok/s over a Thunderbolt cable with a busy main Mac, against 26-52 with the whole model on the worker through RPC; qwen2.5:0.5b generated 1.0 tok/s over Wi-Fi ([USB-C](#measured-between-two-macs-over-a-usb-c-cable), [Thunderbolt](#measured-between-two-macs-over-a-thunderbolt-cable)). The arithmetic leaves no room without RDMA: an M5 Max computes a token of an 8B model in about 10 ms, the second Mac could save 4 ms of that at best, and 65 exchanges over Thunderbolt (0.25-0.5 ms each) cost 16-32 ms. With the model at 70B the second Mac could save about 30 ms per token and 161 exchanges cost 40-80 ms. RDMA brings an exchange under 0.05 ms, and it needs Thunderbolt 5 on both Macs. This build also sends the compute graph again with every token in this mode (4.4 MB per machine and token for a 0.5B model, measured on one Mac), which a USB 2.0 cable alone turns into 5 tok/s at most. `ollama cluster doctor` warns when tensor parallelism is on and the link to the worker has no RDMA.
 
 How it runs: llama.cpp pairs exactly two RPC servers, so the GPU of this machine is served by a second RPC server that Ollama starts next to llama-server and stops with it. It listens on the address of this machine on the route the model loads over (`local_addr` of the worker, or of its `lan` route while the cable is unplugged): through 127.0.0.1 the connection stays on TCP and generation was 4x slower than on one machine (llama3.1:8b 13 tok/s). llama-server gets `--rpc <worker>,<this machine> --device RPC0,RPC1 --split-mode tensor --tensor-split 1,1 -ngl 999 --fit off`. The worker comes first: the first server listens for the second one on its RPC port + 1000 (51052 for the first slot of the worker, 51054 and 51055 for the next ones).
 

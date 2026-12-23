@@ -144,6 +144,8 @@ func (s *Server) ClusterStatusHandler(c *gin.Context) {
 			lm.Devices = runnerDevices(r.llama, r.gpus, gpus)
 			lm.Tensor = llm.TensorParallel(r.pid)
 			lm.WorkerSlots = llm.WorkerSlots(r.pid)
+			lm.Native = clusterNative(r.llama)
+			lm.Both = clusterBoth(r.llama)
 			lm.FellBack = r.fellBack
 		}
 		r.refMu.Unlock()

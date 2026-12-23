@@ -155,3 +155,17 @@ func TestPlacementTensor(t *testing.T) {
 		t.Errorf("rule tensor must be valid: %v", err)
 	}
 }
+
+func TestPlacementBothValid(t *testing.T) {
+	c := &Config{Models: map[string]string{"a": PlaceBoth}}
+	if err := c.Validate(); err != nil {
+		t.Errorf("rule both must be valid: %v", err)
+	}
+	if p := c.Placement("a", 10); p != PlaceBoth {
+		t.Errorf("rule both: %s", p)
+	}
+	c.Models["a"] = "twice"
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "tensor or both") {
+		t.Errorf("unknown placement: %v", err)
+	}
+}

@@ -292,18 +292,25 @@ Rules for single models win over the policy and over tensor parallelism:
   split   across this machine and the worker, by layers
   worker  as worker-first, for this model
   tensor  tensor parallel across both machines, for this model
+  both    the whole model on both machines at once; requests that arrive
+          together are shared between them, so several requests finish
+          sooner than on one machine; one request alone is not faster.
+          It needs one worker with a native runner and room for the whole
+          model on each machine, else the model is placed as under auto
   auto    remove the rule
 
 The worker serves up to max_slots models at once (3 by default), each on an
 RPC server of its own, also several with tensor parallelism. When all of them
 hold a model, a model that would go there loads here as under auto. A request with "cluster_split": true or false
-in its options still forces a split or this machine, and "cluster_tensor":
-true or false forces or forbids tensor parallelism.`,
+in its options still forces a split or this machine, "cluster_tensor":
+true or false forces or forbids tensor parallelism, and "cluster_both":
+true or false forces or forbids running on both machines at once.`,
 		example: `  ollama cluster policy
   ollama cluster policy set worker-first --from 30
   ollama cluster policy set auto --keep-free-here 40
   ollama cluster policy model gpt-oss:120b worker
   ollama cluster policy model qwen3.8:27b tensor
+  ollama cluster policy model llama3.1:8b both
   ollama cluster policy tensor on
   ollama cluster policy model qwen3.8:27b auto`,
 	},

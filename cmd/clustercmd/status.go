@@ -71,6 +71,13 @@ func printStatus(m *mainOllama) {
 	if len(st.Config.Workers) == 0 {
 		fmt.Println("  no second machine; add one with: ollama cluster add <user@host>")
 	}
+	host, _ := os.Hostname()
+	if lines := runnerLines(st.Workers, host, time.Now()); len(lines) > 0 {
+		fmt.Println("\nRunners on workers")
+		for _, line := range lines {
+			fmt.Println("  " + line)
+		}
+	}
 
 	fmt.Println("\nLoaded models")
 	if len(st.Loaded) == 0 {
@@ -94,6 +101,41 @@ func printStatus(m *mainOllama) {
 			fmt.Printf("  %d. %s%s\n", i+1, l.Path, locationNote(l))
 		}
 	}
+}
+
+// runnerLines lists the models the workers run themselves, one line each. A
+// runner started by another head is marked: it takes memory of the worker
+// that this machine did not ask for.
+func runnerLines(workers []cluster.WorkerCheck, host string, now time.Time) []string {
+	var lines []string
+	for _, c := range workers {
+		if c.Status == nil {
+			continue
+		}
+		for _, ri := range c.Status.Runners {
+			state := ri.State
+			lease := "lease ran out"
+			switch {
+			case ri.State == cluster.RunnerExited:
+				// an ended runner has no lease to wait for; say why it ended
+				lease = ""
+				if ri.Exit != "" {
+					state += " (" + ri.Exit + ")"
+				}
+			case ri.LeaseEnd.After(now):
+				lease = "lease " + humanDuration(ri.LeaseEnd.Sub(now))
+			}
+			parts := []string{state}
+			if lease != "" {
+				parts = append(parts, lease)
+			}
+			if ri.Head != "" && ri.Head != host {
+				parts = append(parts, "other head")
+			}
+			lines = append(lines, fmt.Sprintf("%-26s %-34s %s", "worker "+c.Worker.Label(), ri.Model, strings.Join(parts, ", ")))
+		}
+	}
+	return lines
 }
 
 func locationNote(l cluster.Location) string {
@@ -280,6 +322,51 @@ func doctorContainer(ctx context.Context, r *report, m *mainOllama) {
 	}
 }
 
+// runnerRow is the "Runner" row of doctor for a usable worker: whether the
+// worker can run a model itself. Without that every model placed on it goes
+// through RPC, which works but costs more than half of the speed.
+func runnerRow(c cluster.WorkerCheck) (routeRow, bool) {
+	if !c.Usable || c.Status == nil {
+		return routeRow{}, false
+	}
+	if !c.Status.HasFeature(cluster.FeatureRunners) {
+		return routeRow{
+			Level: "warn",
+			Value: "worker build has no native runner",
+			Why:   "Models placed on this worker run through RPC, which is slower: the worker computes, but every token waits for this machine.",
+			Fix:   "update Ollama on the worker and start 'ollama cluster worker' again",
+		}, true
+	}
+	return routeRow{
+		Level: "ok",
+		Value: fmt.Sprintf("native, model cache %s in %s", humanBytes(uint64(max(c.Status.BlobCacheBytes, 0))), c.Status.BlobCacheDir),
+	}, true
+}
+
+// bothRuleRow warns when models have the rule both but the worker cannot run
+// a model itself: such a model then runs on this machine only.
+func bothRuleRow(cfg *cluster.Config, c cluster.WorkerCheck) (routeRow, bool) {
+	if !c.Usable || c.Status == nil || c.Status.HasFeature(cluster.FeatureRunners) {
+		return routeRow{}, false
+	}
+	var names []string
+	for name, p := range cfg.Models {
+		if p == cluster.PlaceBoth {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return routeRow{}, false
+	}
+	slices.Sort(names)
+	return routeRow{
+		Level: "warn",
+		Value: strings.Join(names, ", ") + ": this machine only",
+		Why:   "The rule both needs a worker that runs the model itself; this worker build has no native runner, so these models run on this machine only.",
+		Fix:   "update Ollama on the worker and start 'ollama cluster worker' again",
+	}, true
+}
+
 // doctorFix is the fix doctor prints for a problem of the worker conf. A
 // fix that points to doctor itself becomes the next step: the log of the
 // worker, or, for a worker this machine has no SSH access to, the command
@@ -310,6 +397,16 @@ func doctorWorker(ctx context.Context, r *report, m *mainOllama, c cluster.Worke
 		r.problem("Local Network", w.Label(), c.Problem, doctorFix(conf, c.Fix))
 	default:
 		r.ok(name, fmt.Sprintf("%s %s, Ollama %s, %s", w.Label(), w.Endpoint(), c.Status.Version, busyState(c)))
+	}
+	if row, ok := runnerRow(c); ok {
+		if row.Level == "ok" {
+			r.ok("Runner", row.Value)
+		} else {
+			r.warn("Runner", row.Value, row.Why, row.Fix)
+		}
+	}
+	if row, ok := bothRuleRow(&m.status.Config, c); ok {
+		r.warn("Rule both", row.Value, row.Why, row.Fix)
 	}
 	tbActive := false
 	if cableIdle(conf, c) {

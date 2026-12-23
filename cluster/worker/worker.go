@@ -60,6 +60,14 @@ type Options struct {
 
 	// SlotIdle is how long a released extra RPC server is kept (0 = default).
 	SlotIdle time.Duration
+
+	// BlobDir is where the model files of runners are kept, by digest
+	// (default <user cache dir>/ollama-cluster/blobs).
+	BlobDir string
+
+	// BlobKeepFree is the disk space the blob cache leaves free, evicting
+	// unused blobs to stay above it (0 = default, 10 GiB).
+	BlobKeepFree uint64
 }
 
 // Worker supervises the RPC server processes.
@@ -95,6 +103,16 @@ type Worker struct {
 	// may be missing before the worker gives up the model on it.
 	poll      time.Duration
 	goneGrace time.Duration
+
+	// blobs holds the model files of runners; runners are the llama-servers
+	// this worker runs itself, by id, guarded by mu; runnerSeq numbers them.
+	blobs     *blobCache
+	runners   map[string]*runner
+	runnerSeq int
+	// runLlama runs a llama-server until it exits or ctx ends; tests
+	// replace it. runnerTransport reaches the runners on 127.0.0.1.
+	runLlama        func(ctx context.Context, p *runnerProc) error
+	runnerTransport http.RoundTripper
 }
 
 // slot is one RPC server.
@@ -151,6 +169,16 @@ func newWorker(opts Options) *Worker {
 	if opts.SlotIdle <= 0 {
 		opts.SlotIdle = cluster.DefaultSlotIdle
 	}
+	if opts.BlobDir == "" {
+		dir, err := os.UserCacheDir()
+		if err != nil {
+			dir = os.TempDir()
+		}
+		opts.BlobDir = filepath.Join(dir, "ollama-cluster", "blobs")
+	}
+	if opts.BlobKeepFree == 0 {
+		opts.BlobKeepFree = 10 << 30
+	}
 	w := &Worker{
 		opts:       opts,
 		ports:      cluster.SlotPorts(opts.RPCPort, opts.StatusPort, opts.MaxSlots),
@@ -162,6 +190,12 @@ func newWorker(opts Options) *Worker {
 		now:       time.Now,
 		poll:      2 * time.Second,
 		goneGrace: cluster.RouteGoneGrace,
+		blobs:     newBlobCache(opts.BlobDir, opts.BlobKeepFree),
+		runners:   map[string]*runner{},
+		runLlama:  runLlamaServer,
+		// no response timeout: a generation streams as long as it takes;
+		// no compression, so the bytes of llama-server pass as they are
+		runnerTransport: &http.Transport{DisableCompression: true, MaxIdleConnsPerHost: 16, IdleConnTimeout: 90 * time.Second},
 	}
 	if runtime.GOOS != "linux" {
 		w.sockets = w.outputSockets
@@ -217,7 +251,11 @@ func Run(ctx context.Context, opts Options) error {
 		"max_slots", w.opts.MaxSlots, "slot_idle", w.opts.SlotIdle)
 	go w.listenLoop(ctx, srv, listeners)
 	go w.reapLoop(ctx)
-	return w.supervise(ctx)
+	go w.runnerLoop(ctx)
+	err := w.supervise(ctx)
+	// a runner must not outlive the worker that answers for it
+	w.stopRunners()
+	return err
 }
 
 // selfAssignedNet is the only network an address that is not in Addrs may be
@@ -781,6 +819,7 @@ func (w *Worker) handler() http.Handler {
 		w.release(req.Endpoint)
 		rw.WriteHeader(http.StatusNoContent)
 	})
+	w.runnerRoutes(mux)
 	return mux
 }
 
@@ -1059,7 +1098,11 @@ func (w *Worker) snapshot() cluster.WorkerStatus {
 		}
 		st.Slots = append(st.Slots, ss)
 	}
+	st.Runners = w.runnerInfos()
 	w.mu.Unlock()
+	st.Features = []string{cluster.FeatureRunners}
+	st.BlobCacheBytes = w.blobs.size()
+	st.BlobCacheDir = w.opts.BlobDir
 
 	if st.Running {
 		st.LastError = ""

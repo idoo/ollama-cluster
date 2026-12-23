@@ -491,7 +491,15 @@ func placement(st *cluster.StatusResponse, l cluster.LoadedModel) string {
 		return "here"
 	}
 	if local == 0 {
+		if l.Native {
+			// the worker runs the model itself: nothing waits for this machine
+			return "worker (native): " + strings.Join(parts, " + ")
+		}
 		return "worker: " + strings.Join(parts, " + ")
+	}
+	if l.Both {
+		// each side holds the whole model, not a share of it
+		return "both: here " + humanBytes(local) + " + " + strings.Join(parts, " + ")
 	}
 	if l.Tensor {
 		return "tensor: here " + humanBytes(local) + " + " + strings.Join(parts, " + ")
