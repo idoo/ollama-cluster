@@ -68,6 +68,10 @@ type Options struct {
 	// BlobKeepFree is the disk space the blob cache leaves free, evicting
 	// unused blobs to stay above it (0 = default, 10 GiB).
 	BlobKeepFree uint64
+
+	// MaxRunners is how many llama-servers the worker runs at once for the
+	// main Ollama (0 = default, 4).
+	MaxRunners int
 }
 
 // Worker supervises the RPC server processes.
@@ -113,6 +117,15 @@ type Worker struct {
 	// replace it. runnerTransport reaches the runners on 127.0.0.1.
 	runLlama        func(ctx context.Context, p *runnerProc) error
 	runnerTransport http.RoundTripper
+
+	// procCommand gives the command line of a process, llamaExe the path of
+	// the bundled llama-server and killProc kills a process: they find and
+	// end the runners a killed worker left. Tests replace them. pidMu
+	// orders the writes of the pid file.
+	procCommand func(pid int) (string, bool)
+	llamaExe    func() (string, error)
+	killProc    func(pid int) error
+	pidMu       sync.Mutex
 }
 
 // slot is one RPC server.
@@ -170,14 +183,17 @@ func newWorker(opts Options) *Worker {
 		opts.SlotIdle = cluster.DefaultSlotIdle
 	}
 	if opts.BlobDir == "" {
-		dir, err := os.UserCacheDir()
-		if err != nil {
-			dir = os.TempDir()
+		// without a cache directory there is no blob directory: the temp
+		// directory is shared with every user of the machine
+		if dir, err := os.UserCacheDir(); err == nil {
+			opts.BlobDir = filepath.Join(dir, "ollama-cluster", "blobs")
 		}
-		opts.BlobDir = filepath.Join(dir, "ollama-cluster", "blobs")
 	}
 	if opts.BlobKeepFree == 0 {
 		opts.BlobKeepFree = 10 << 30
+	}
+	if opts.MaxRunners <= 0 {
+		opts.MaxRunners = defaultMaxRunners
 	}
 	w := &Worker{
 		opts:       opts,
@@ -190,12 +206,17 @@ func newWorker(opts Options) *Worker {
 		now:       time.Now,
 		poll:      2 * time.Second,
 		goneGrace: cluster.RouteGoneGrace,
-		blobs:     newBlobCache(opts.BlobDir, opts.BlobKeepFree),
 		runners:   map[string]*runner{},
 		runLlama:  runLlamaServer,
 		// no response timeout: a generation streams as long as it takes;
 		// no compression, so the bytes of llama-server pass as they are
 		runnerTransport: &http.Transport{DisableCompression: true, MaxIdleConnsPerHost: 16, IdleConnTimeout: 90 * time.Second},
+		procCommand:     processCommand,
+		llamaExe:        func() (string, error) { return llm.FindLlamaCppBinary("llama-server") },
+		killProc:        killProcess,
+	}
+	if opts.BlobDir != "" {
+		w.blobs = newBlobCache(opts.BlobDir, opts.BlobKeepFree)
 	}
 	if runtime.GOOS != "linux" {
 		w.sockets = w.outputSockets
@@ -233,6 +254,11 @@ func Run(ctx context.Context, opts Options) error {
 		StartedAt: time.Now(),
 	}
 
+	if w.blobs == nil {
+		slog.Warn("native runners are off: "+noBlobDir, "error", "the user cache directory is unknown")
+	}
+	w.killLeftoverRunners()
+
 	srv := &http.Server{Handler: w.handler(), ReadHeaderTimeout: 5 * time.Second}
 	listeners := map[string]net.Listener{}
 	if err := w.syncListeners(srv, listeners, w.usableAddrs()); err != nil {
@@ -248,7 +274,7 @@ func Run(ctx context.Context, opts Options) error {
 
 	slog.Info("cluster worker starting", "version", version.Version, "llama_cpp", cluster.LlamaCppVersion,
 		"addrs", strings.Join(w.opts.Addrs, ","), "auto_cable", w.opts.AutoCable, "rpc_port", w.opts.RPCPort, "status_port", w.opts.StatusPort,
-		"max_slots", w.opts.MaxSlots, "slot_idle", w.opts.SlotIdle)
+		"max_slots", w.opts.MaxSlots, "slot_idle", w.opts.SlotIdle, "max_runners", w.opts.MaxRunners, "blob_dir", w.opts.BlobDir)
 	go w.listenLoop(ctx, srv, listeners)
 	go w.reapLoop(ctx)
 	go w.runnerLoop(ctx)
@@ -820,7 +846,7 @@ func (w *Worker) handler() http.Handler {
 		rw.WriteHeader(http.StatusNoContent)
 	})
 	w.runnerRoutes(mux)
-	return mux
+	return hostGuard(mux)
 }
 
 // requestAddr returns the address of Addrs a request came in on: the RPC
@@ -1100,9 +1126,16 @@ func (w *Worker) snapshot() cluster.WorkerStatus {
 	}
 	st.Runners = w.runnerInfos()
 	w.mu.Unlock()
-	st.Features = []string{cluster.FeatureRunners}
-	st.BlobCacheBytes = w.blobs.size()
-	st.BlobCacheDir = w.opts.BlobDir
+	// the whole id is the key to a runner; the status is open to anyone
+	// who reaches the port
+	for i := range st.Runners {
+		st.Runners[i].ID = publicRunnerID(st.Runners[i].ID)
+	}
+	if w.blobs != nil {
+		st.Features = []string{cluster.FeatureRunners}
+		st.BlobCacheBytes = w.blobs.size()
+		st.BlobCacheDir = w.opts.BlobDir
+	}
 
 	if st.Running {
 		st.LastError = ""

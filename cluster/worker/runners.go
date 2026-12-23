@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ollama/ollama/cluster"
@@ -179,6 +180,7 @@ func runLlamaServer(ctx context.Context, p *runnerProc) error {
 	cmd := exec.CommandContext(ctx, exe, p.args...)
 	cmd.WaitDelay = 5 * time.Second
 	llm.SetupLlamaServerCommandEnv(cmd, exe, libDirs, nil)
+	setRunnerDeathSignal(cmd)
 	if len(p.env) > 0 {
 		if cmd.Env == nil {
 			cmd.Env = os.Environ()
@@ -237,10 +239,10 @@ func (w *Worker) runnerRoutes(mux *http.ServeMux) {
 			serve(rw, r, ref)
 		}
 	}
-	mux.HandleFunc("HEAD /v1/blobs/{ref}", blob(w.blobs.serveHead))
-	mux.HandleFunc("PUT /v1/blobs/{ref}", blob(w.blobs.servePut))
+	mux.HandleFunc("HEAD /v1/blobs/{ref}", w.needBlobs(func(rw http.ResponseWriter, r *http.Request) { blob(w.blobs.serveHead)(rw, r) }))
+	mux.HandleFunc("PUT /v1/blobs/{ref}", w.needBlobs(func(rw http.ResponseWriter, r *http.Request) { blob(w.blobs.servePut)(rw, r) }))
 
-	mux.HandleFunc("POST /v1/runners", w.handleRunnerStart)
+	mux.HandleFunc("POST /v1/runners", w.needBlobs(needJSON(w.handleRunnerStart)))
 	mux.HandleFunc("GET /v1/runners/{id}", func(rw http.ResponseWriter, r *http.Request) {
 		info, ok := w.runnerInfo(r.PathValue("id"))
 		if !ok {
@@ -249,7 +251,7 @@ func (w *Worker) runnerRoutes(mux *http.ServeMux) {
 		}
 		writeRunnerInfo(rw, http.StatusOK, info)
 	})
-	mux.HandleFunc("POST /v1/runners/{id}/renew", func(rw http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /v1/runners/{id}/renew", needJSON(func(rw http.ResponseWriter, r *http.Request) {
 		rn := w.findRunner(r.PathValue("id"))
 		if rn == nil {
 			runnerError(rw, http.StatusNotFound, "no such runner")
@@ -258,7 +260,7 @@ func (w *Worker) runnerRoutes(mux *http.ServeMux) {
 		w.renewRunner(rn)
 		info, _ := w.runnerInfo(rn.info.ID)
 		writeRunnerInfo(rw, http.StatusOK, info)
-	})
+	}))
 	mux.HandleFunc("DELETE /v1/runners/{id}", func(rw http.ResponseWriter, r *http.Request) {
 		if rn := w.findRunner(r.PathValue("id")); rn != nil {
 			w.stopRunner(rn, "stopped")
@@ -415,7 +417,9 @@ func (w *Worker) handleRunnerStart(rw http.ResponseWriter, r *http.Request) {
 	args = append(args, fileArgs[2:]...)
 	args = append(args, req.Args...)
 
-	lease := time.Duration(req.LeaseSeconds) * time.Second
+	// a runner whose head is gone must not hold the memory for long; the
+	// seconds are clamped before they become a duration, which could overflow
+	lease := time.Duration(min(req.LeaseSeconds, int(maxRunnerLease/time.Second))) * time.Second
 	if lease <= 0 {
 		lease = cluster.DefaultRunnerLease
 	}
@@ -423,6 +427,19 @@ func (w *Worker) handleRunnerStart(rw http.ResponseWriter, r *http.Request) {
 	rn := &runner{lease: lease, log: newRunnerLog(), cancel: cancel, release: release, done: make(chan struct{})}
 
 	w.mu.Lock()
+	running := 0
+	for _, o := range w.runners {
+		if o.info.State != cluster.RunnerExited {
+			running++
+		}
+	}
+	if running >= w.opts.MaxRunners {
+		w.mu.Unlock()
+		cancel()
+		releaseAll()
+		runnerError(rw, http.StatusServiceUnavailable, fmt.Sprintf("the worker runs %d models already, its limit; stop one or start the worker with a higher --max-runners", running))
+		return
+	}
 	w.runnerSeq++
 	now := w.now()
 	rn.info = cluster.RunnerInfo{
@@ -452,6 +469,7 @@ func (w *Worker) superviseRunner(ctx context.Context, rn *runner, p *runnerProc)
 		w.mu.Lock()
 		rn.info.PID = pid
 		w.mu.Unlock()
+		w.recordRunnerPids()
 	}
 	go w.awaitRunnerHealth(ctx, rn)
 
@@ -476,6 +494,7 @@ func (w *Worker) superviseRunner(ctx context.Context, rn *runner, p *runnerProc)
 	info := w.infoLocked(rn)
 	w.mu.Unlock()
 	slog.Info("runner ended", "id", info.ID, "model", info.Model, "exit", info.Exit, "last_line", info.LastLine)
+	w.recordRunnerPids()
 	close(rn.done)
 }
 
@@ -557,8 +576,10 @@ func (w *Worker) handleRunnerLog(rw http.ResponseWriter, r *http.Request) {
 }
 
 // handleRunnerProxy passes a request of the head to the llama-server of a
-// runner. A request in flight keeps the lease: a long generation must not
-// lose its runner because the head's renewals were late.
+// runner. A request that moves bytes keeps the lease: a long generation
+// must not lose its runner because the head's renewals were late. One that
+// moves nothing does not, so a connection held open without traffic cannot
+// keep a runner alive after its head is gone.
 func (w *Worker) handleRunnerProxy(rw http.ResponseWriter, r *http.Request) {
 	rn := w.findRunner(r.PathValue("id"))
 	if rn == nil {
@@ -573,6 +594,12 @@ func (w *Worker) handleRunnerProxy(rw http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var moved atomic.Int64
+	if r.Body != nil && r.Body != http.NoBody {
+		r.Body = &countingBody{ReadCloser: r.Body, n: &moved}
+	}
+	rw = &countingWriter{ResponseWriter: rw, n: &moved}
+
 	w.renewRunner(rn)
 	stop := make(chan struct{})
 	go func() {
@@ -583,7 +610,9 @@ func (w *Worker) handleRunnerProxy(rw http.ResponseWriter, r *http.Request) {
 			case <-stop:
 				return
 			case <-t.C:
-				w.renewRunner(rn)
+				if moved.Swap(0) > 0 {
+					w.renewRunner(rn)
+				}
 			}
 		}
 	}()

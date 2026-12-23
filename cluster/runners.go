@@ -175,8 +175,14 @@ type RemoteRunner struct {
 	Info   RunnerInfo
 }
 
+// workerHost is the Host header of every request to the status port of a
+// worker. The worker refuses names it does not know, so that a web page
+// cannot reach the port through a DNS name of its own; this one it knows,
+// whatever address the worker is configured by.
+const workerHost = "cluster-worker"
+
 // runnerHost is the host of every runner URL; RouteTransport ignores it.
-const runnerHost = "http://cluster-worker"
+const runnerHost = "http://" + workerHost
 
 // WorkerHasRunners reports whether the worker runs models itself. The
 // environment OLLAMA_CLUSTER_NATIVE=0 turns it off, for comparing with RPC
@@ -413,7 +419,8 @@ func runnerCall(ctx context.Context, w Worker, method, path string, body []byte,
 	if err != nil {
 		return info, err
 	}
-	if body != nil {
+	if method == http.MethodPost {
+		// the worker takes commands only as JSON, also those without a body
 		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := runnerClient(w).Do(req)

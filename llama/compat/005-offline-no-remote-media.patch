@@ -1,0 +1,138 @@
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index 5bf2ec1..405a0f4 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -1211,20 +1211,24 @@ json oaicompat_completion_params_parse(const json & body) {
+ }
+ 
+ // url can be
+-// - http(s):// for remote files
++// - http(s):// for remote files (refused if offline is set)
+ // - file:// for local files (only allowed if media_path is set)
+ // - data: for base64 encoded data with uri scheme (e.g. data:image/png;base64,...)
+ // - raw base64 encoded data
+ void handle_media(
+         std::vector<raw_buffer> & out_files,
+         const std::string & url,
+-        const std::string & media_path) {
++        const std::string & media_path,
++        bool offline) {
+     if (!media_path.empty()) {
+         // should already be enforced by arg.cpp, but checking just in case
+         GGML_ASSERT(media_path.back() == DIRECTORY_SEPARATOR);
+     }
+ 
+     if (string_starts_with(url, "http")) {
++        if (offline) {
++            throw std::invalid_argument("remote media URLs are not fetched in offline mode");
++        }
+         // download remote image
+         // TODO @ngxson : maybe make these params configurable
+         common_remote_params params;
+@@ -1296,7 +1300,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
+ 
+             json image_url = json_value(p, "image_url", json::object());
+             std::string url = json_value(image_url, "url", std::string());
+-            handle_media(out_files, url, opt.media_path);
++            handle_media(out_files, url, opt.media_path, opt.offline);
+ 
+             p["type"] = "media_marker";
+             p["text"] = get_media_marker();
+@@ -1311,7 +1315,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
+             json input_audio = json_value(p, "input_audio", json::object());
+             std::string url  = json_value(input_audio, "data",
+                                     json_value(input_audio, "url", std::string()));
+-            handle_media(out_files, url, opt.media_path);
++            handle_media(out_files, url, opt.media_path, opt.offline);
+ 
+             p["type"] = "media_marker";
+             p["text"] = get_media_marker();
+@@ -1326,7 +1330,7 @@ static void oaicompat_content_load_media(json & content, const server_chat_param
+             json input_video = json_value(p, type, json::object());
+             std::string url  = json_value(input_video, "data",
+                                     json_value(input_video, "url", std::string()));
+-            handle_media(out_files, url, opt.media_path);
++            handle_media(out_files, url, opt.media_path, opt.offline);
+ 
+             p["type"] = "media_marker";
+             p["text"] = get_media_marker();
+diff --git a/tools/server/server-common.h b/tools/server/server-common.h
+index ca87046..b5a58ae 100644
+--- a/tools/server/server-common.h
++++ b/tools/server/server-common.h
+@@ -300,10 +300,12 @@ llama_tokens tokenize_mixed(const llama_vocab * vocab, const json & json_prompt,
+ size_t validate_utf8(const std::string& text);
+ 
+ // load a media file from an URL (http, file, data) or from raw base64 data
++// if offline is set, http(s) URLs are refused instead of downloaded
+ void handle_media(
+         std::vector<raw_buffer> & out_files,
+         const std::string & url,
+-        const std::string & media_path);
++        const std::string & media_path,
++        bool offline);
+ 
+ // process mtmd prompt, return the server_tokens containing both text tokens and media chunks
+ // if is_placeholder is true, the media chunk will be treated as placeholder for counting tokens; the output tokens are not usable for actual inference (e.g. for submitting a task to server_queue)
+@@ -315,7 +317,7 @@ server_tokens process_mtmd_prompt(
+                                           bool is_placeholder = false);
+ 
+ // decode one media url (http/file/data-uri) into out_files; throws on failure
+-void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path);
++void handle_media(std::vector<raw_buffer> & out_files, const std::string & url, const std::string & media_path, bool offline);
+ 
+ /**
+  * break the input "prompt" object into multiple prompt if needed, then tokenize them
+@@ -366,6 +368,7 @@ struct server_chat_params {
+     std::string reasoning_budget_message;
+     std::string media_path;
+     bool force_pure_content = false;
++    bool offline = false; // --offline: remote media URLs are refused
+ };
+ 
+ // used by /completions endpoint
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 5a44bb7..f48f7bb 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1739,7 +1739,8 @@ private:
+                 /* reasoning_budget      */ params_base.sampling.reasoning_budget_tokens,
+                 /* reasoning_budget_msg  */ params_base.sampling.reasoning_budget_message,
+                 /* media_path            */ params_base.media_path,
+-                /* force_pure_content    */ params_base.force_pure_content_parser
++                /* force_pure_content    */ params_base.force_pure_content_parser,
++                /* offline               */ params_base.offline
+             };
+ 
+             {
+@@ -6944,7 +6945,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_rerank_impl(const se
+         auto add_image = [&](const std::string & url) {
+             // marker is appended by format_prompt_rerank, one per decoded file
+             try {
+-                handle_media(out_files, url, params.media_path);
++                handle_media(out_files, url, params.media_path, params.offline);
+             } catch (const std::runtime_error & e) {
+                 throw std::invalid_argument(e.what());
+             }
+diff --git a/tools/server/server-decision.cpp b/tools/server/server-decision.cpp
+index a48786c..ad16d27 100644
+--- a/tools/server/server-decision.cpp
++++ b/tools/server/server-decision.cpp
+@@ -396,7 +396,7 @@ static void decision_load_image(const json & url, std::vector<raw_buffer> & file
+     if (files.size() >= DECISION_MAX_IMAGES) {
+         throw std::invalid_argument(string_format("too many images, the maximum is %zu", DECISION_MAX_IMAGES));
+     }
+-    handle_media(files, url.get<std::string>(), "");
++    handle_media(files, url.get<std::string>(), "", /* offline */ true);
+ }
+ 
+ // audio is base64 data, as a data URL or not (OpenAI input_audio)
+@@ -407,7 +407,7 @@ static void decision_load_audio(const json & data, std::vector<raw_buffer> & fil
+     if (files.size() >= DECISION_MAX_IMAGES) {
+         throw std::invalid_argument(string_format("too many media files, the maximum is %zu", DECISION_MAX_IMAGES));
+     }
+-    handle_media(files, data.get<std::string>(), "");
++    handle_media(files, data.get<std::string>(), "", /* offline */ true);
+ }
+ 
+ json server_decision_context::parse_state(const json & body, std::vector<raw_buffer> & files) const {

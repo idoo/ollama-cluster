@@ -221,6 +221,7 @@ func ProbeWorker(ctx context.Context, w Worker) (*WorkerStatus, error) {
 	if err != nil {
 		return nil, err
 	}
+	req.Host = workerHost
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		if localNetworkBlocked(runtime.GOOS, err) {

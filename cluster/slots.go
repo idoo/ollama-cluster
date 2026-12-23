@@ -84,6 +84,7 @@ func acquireSlot(ctx context.Context, w Worker) (SlotLease, error) {
 	if err != nil {
 		return lease, err
 	}
+	req.Host = workerHost
 	resp, err := slotClient.Do(req)
 	if err != nil {
 		return lease, fmt.Errorf("worker %s: reserving an RPC slot: %w", w.Label(), err)
@@ -141,6 +142,7 @@ func ReleaseSlots(ctx context.Context, slots map[string]string) {
 		if err != nil {
 			continue
 		}
+		req.Host = workerHost
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := httpClient.Do(req)
 		if err != nil {

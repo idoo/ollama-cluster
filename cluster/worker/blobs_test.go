@@ -105,7 +105,7 @@ func TestBlobUploadResume(t *testing.T) {
 	half := int64(len(data) / 2)
 
 	putBlob(c, ref, 0, &brokenBody{bytes.NewReader(data[:half])}, int64(len(data)))
-	if n, ok := fileSize(filepath.Join(c.dir, ref+blobPartialSuffix)); !ok || n != half {
+	if n, ok, _ := fileSize(filepath.Join(c.dir, ref+blobPartialSuffix)); !ok || n != half {
 		t.Fatalf("partial = %d bytes (%v), want %d", n, ok, half)
 	}
 	if _, _, ok := c.acquire(ref); ok {
@@ -169,7 +169,7 @@ func TestBlobSecondWriter(t *testing.T) {
 	}
 	// The pipe write returns once the handler has read the bytes; wait for them on disk.
 	deadline := time.Now().Add(5 * time.Second)
-	for n, _ := fileSize(filepath.Join(c.dir, ref+blobPartialSuffix)); n != 11; n, _ = fileSize(filepath.Join(c.dir, ref+blobPartialSuffix)) {
+	for n, _, _ := fileSize(filepath.Join(c.dir, ref+blobPartialSuffix)); n != 11; n, _, _ = fileSize(filepath.Join(c.dir, ref+blobPartialSuffix)) {
 		if time.Now().After(deadline) {
 			t.Fatalf("partial = %d bytes, want 11", n)
 		}
@@ -230,7 +230,7 @@ func TestBlobEviction(t *testing.T) {
 	if rec := putBlob(c, blobOf(data), 0, bytes.NewReader(data), int64(len(data))); rec.Code != http.StatusCreated {
 		t.Fatalf("PUT needing %d bytes = %d %s, want 201", len(data), rec.Code, rec.Body)
 	}
-	exists := func(b []byte) bool { _, ok := fileSize(filepath.Join(c.dir, blobOf(b))); return ok }
+	exists := func(b []byte) bool { _, ok, _ := fileSize(filepath.Join(c.dir, blobOf(b))); return ok }
 	if exists(old) || !exists(mid) || !exists(pinned) {
 		t.Fatalf("after eviction old=%v mid=%v pinned=%v, want only old gone", exists(old), exists(mid), exists(pinned))
 	}
@@ -240,8 +240,9 @@ func TestBlobEviction(t *testing.T) {
 	if rec.Code != http.StatusInsufficientStorage {
 		t.Fatalf("PUT that cannot fit = %d %s, want 507", rec.Code, rec.Body)
 	}
-	if exists(mid) || !exists(pinned) {
-		t.Fatalf("after 507 mid=%v pinned=%v, want mid evicted and pinned kept", exists(mid), exists(pinned))
+	// Even removing every unused blob would not make room, so none is removed.
+	if !exists(mid) || !exists(data) || !exists(pinned) {
+		t.Fatalf("after 507 mid=%v new=%v pinned=%v, want all kept", exists(mid), exists(data), exists(pinned))
 	}
 	if !bytes.Contains(rec.Body.Bytes(), []byte("more bytes are needed")) {
 		t.Fatalf("507 body %q does not say how much is missing", rec.Body)
@@ -298,5 +299,153 @@ func TestBlobDirCreatedByFirstPut(t *testing.T) {
 	}
 	if c.size() != 5 {
 		t.Fatalf("size after first PUT = %d, want 5", c.size())
+	}
+}
+
+func TestBlobChunkedRefused(t *testing.T) {
+	c := newTestBlobCache(t)
+	ref := blobOf([]byte("model"))
+	if rec := putBlob(c, ref, 0, bytes.NewReader([]byte("model")), -1); rec.Code != http.StatusLengthRequired {
+		t.Fatalf("PUT without a length = %d %s, want 411", rec.Code, rec.Body)
+	}
+	if _, err := os.Stat(c.dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a refused chunked PUT created the cache: %v", err)
+	}
+}
+
+func TestBlobParallelReservation(t *testing.T) {
+	c := newTestBlobCache(t)
+	c.free = func(string) (uint64, error) { return 100, nil }
+	first := bytes.Repeat([]byte("a"), 60)
+	pr, pw := io.Pipe()
+	done := make(chan int)
+	go func() { done <- putBlob(c, blobOf(first), 0, pr, int64(len(first))).Code }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		c.mu.Lock()
+		r := c.reserved
+		c.mu.Unlock()
+		if r == 60 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("reserved = %d, want 60", r)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// 60 bytes fit into 100 alone, but not next to the 60 in flight.
+	second := bytes.Repeat([]byte("b"), 60)
+	if rec := putBlob(c, blobOf(second), 0, bytes.NewReader(second), int64(len(second))); rec.Code != http.StatusInsufficientStorage {
+		t.Fatalf("parallel PUT = %d %s, want 507", rec.Code, rec.Body)
+	}
+	pw.Write(first)
+	pw.Close()
+	if code := <-done; code != http.StatusCreated {
+		t.Fatalf("first PUT = %d, want 201", code)
+	}
+	if c.reserved != 0 {
+		t.Fatalf("reserved after both ended = %d, want 0", c.reserved)
+	}
+}
+
+type failingWriter struct{ f io.WriteCloser }
+
+func (w failingWriter) Write(p []byte) (int, error) { return 0, errors.New("no space left on device") }
+func (w failingWriter) Close() error                { return w.f.Close() }
+
+func TestBlobWriteErrorDropsPartial(t *testing.T) {
+	c := newTestBlobCache(t)
+	c.openPartial = func(path string) (io.WriteCloser, error) {
+		f, err := openPartialFile(path)
+		return failingWriter{f}, err
+	}
+	data := []byte("model bytes")
+	ref := blobOf(data)
+	if rec := putBlob(c, ref, 0, bytes.NewReader(data), int64(len(data))); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("PUT on a failing disk = %d %s, want 500", rec.Code, rec.Body)
+	}
+	if _, err := os.Lstat(filepath.Join(c.dir, ref+blobPartialSuffix)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("partial left after a write error: %v", err)
+	}
+}
+
+func TestBlobAbandonedPartials(t *testing.T) {
+	c := newTestBlobCache(t)
+	c.staleAfter = time.Minute
+	if err := os.MkdirAll(c.dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stale, fresh, busy := blobOf([]byte("stale")), blobOf([]byte("fresh")), blobOf([]byte("busy"))
+	old := time.Now().Add(-time.Hour)
+	for _, ref := range []string{stale, fresh, busy} {
+		p := filepath.Join(c.dir, ref+blobPartialSuffix)
+		if err := os.WriteFile(p, []byte("part"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if ref != fresh {
+			if err := os.Chtimes(p, old, old); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	c.writing[busy] = true
+	// The first PUT of the cache sweeps, whatever it is for.
+	if rec := putBlob(c, blobOf([]byte("other")), 7, bytes.NewReader([]byte("x")), 1); rec.Code != http.StatusConflict {
+		t.Fatalf("PUT at a wrong offset = %d, want 409", rec.Code)
+	}
+	for ref, want := range map[string]bool{stale: false, fresh: true, busy: true} {
+		if _, ok, _ := fileSize(filepath.Join(c.dir, ref+blobPartialSuffix)); ok != want {
+			t.Errorf("partial %s present=%v, want %v", ref[:12], ok, want)
+		}
+	}
+}
+
+func TestBlobEmptyPutKeepsPartial(t *testing.T) {
+	c := newTestBlobCache(t)
+	data := []byte("some model bytes")
+	ref := blobOf(data)
+	putBlob(c, ref, 0, &brokenBody{bytes.NewReader(data[:5])}, int64(len(data)))
+	rec := putBlob(c, ref, 5, bytes.NewReader(nil), 0)
+	if rec.Code != http.StatusConflict || responseOffset(t, rec) != 5 {
+		t.Fatalf("empty PUT = %d %s, want 409 offset 5", rec.Code, rec.Body)
+	}
+	if n, ok, _ := fileSize(filepath.Join(c.dir, ref+blobPartialSuffix)); !ok || n != 5 {
+		t.Fatalf("partial after an empty PUT = %d (%v), want 5 bytes kept", n, ok)
+	}
+}
+
+func TestBlobSymlinkRefused(t *testing.T) {
+	c := newTestBlobCache(t)
+	if err := os.MkdirAll(c.dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(t.TempDir(), "victim")
+	if err := os.WriteFile(victim, []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("model")
+	ref := blobOf(data)
+	if err := os.Symlink(victim, filepath.Join(c.dir, ref+blobPartialSuffix)); err != nil {
+		t.Skipf("no symlinks here: %v", err)
+	}
+	if rec := headBlob(c, ref); rec.Code != http.StatusNotFound {
+		t.Fatalf("HEAD of a symlinked partial = %d, want 404", rec.Code)
+	}
+	if rec := putBlob(c, ref, 0, bytes.NewReader(data), int64(len(data))); rec.Code != http.StatusInternalServerError {
+		t.Fatalf("PUT onto a symlinked partial = %d %s, want 500", rec.Code, rec.Body)
+	}
+	if got, _ := os.ReadFile(victim); string(got) != "secret" {
+		t.Fatalf("the symlink target was written: %q", got)
+	}
+
+	other := blobOf([]byte("other"))
+	if err := os.Symlink(victim, filepath.Join(c.dir, other)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := c.acquire(other); ok {
+		t.Fatal("acquire followed a symlinked blob")
+	}
+	if c.size() != 0 {
+		t.Fatalf("size counted a symlink: %d", c.size())
 	}
 }

@@ -4,6 +4,9 @@ package worker
 
 import "syscall"
 
+// openNoFollow makes opening a symlinked blob fail instead of following it.
+const openNoFollow = syscall.O_NOFOLLOW
+
 // diskFree reports the bytes an unprivileged process may still write on the
 // filesystem that holds dir.
 func diskFree(dir string) (uint64, error) {

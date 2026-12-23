@@ -67,6 +67,10 @@ func (f *fakeLlama) run(ctx context.Context, p *runnerProc) error {
 			fl.Flush()
 		}
 	})
+	mux.HandleFunc("/hang", func(rw http.ResponseWriter, r *http.Request) {
+		// a request that moves no bytes until the client or the runner ends
+		<-r.Context().Done()
+	})
 	mux.HandleFunc("/", func(rw http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(rw, "%s %s?%s", r.Method, r.URL.Path, r.URL.RawQuery)
 	})
@@ -263,7 +267,7 @@ func TestRunnerLeaseRunsOut(t *testing.T) {
 	// renewals keep it past several leases
 	for range 3 {
 		clock.add(8 * time.Second)
-		resp, err := http.Post(srv.URL+"/v1/runners/"+info.ID+"/renew", "", nil)
+		resp, err := http.Post(srv.URL+"/v1/runners/"+info.ID+"/renew", "application/json", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -292,7 +296,7 @@ func TestRunnerLeaseRunsOut(t *testing.T) {
 	if code, _ := getRunner(t, srv, info.ID); code != http.StatusNotFound {
 		t.Errorf("exited runner still listed: %d", code)
 	}
-	resp, _ := http.Post(srv.URL+"/v1/runners/"+info.ID+"/renew", "", nil)
+	resp, _ := http.Post(srv.URL+"/v1/runners/"+info.ID+"/renew", "application/json", nil)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusNotFound {
 		t.Errorf("renew of a gone runner: %s", resp.Status)
@@ -494,10 +498,26 @@ func TestRunnerStatusListsRunners(t *testing.T) {
 	if !st.HasFeature(cluster.FeatureRunners) {
 		t.Errorf("features %v", st.Features)
 	}
-	if len(st.Runners) != 2 || st.Runners[0].ID != first.ID || st.Runners[1].ID != second.ID {
+	if len(st.Runners) != 2 || st.Runners[0].ID != "r1" || st.Runners[1].ID != "r2" || publicRunnerID(first.ID) != "r1" {
 		t.Errorf("runners %+v", st.Runners)
 	}
 	if st.BlobCacheBytes != int64(len("GGUF fake model")) || st.BlobCacheDir == "" {
 		t.Errorf("blob cache %d %q", st.BlobCacheBytes, st.BlobCacheDir)
+	}
+
+	// the status hides the key, the full id still reaches the runner
+	resp2, err := http.Get(srv.URL + cluster.RunnerProxyPrefix + second.ID + "/proxy/v1/models")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || string(body) != "GET /v1/models?" {
+		t.Errorf("proxy with the full id: %s %q", resp2.Status, body)
+	}
+	resp3, _ := http.Get(srv.URL + cluster.RunnerProxyPrefix + "r2/proxy/v1/models")
+	resp3.Body.Close()
+	if resp3.StatusCode != http.StatusNotFound {
+		t.Errorf("proxy with the status id: %s, want 404", resp3.Status)
 	}
 }

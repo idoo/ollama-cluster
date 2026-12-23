@@ -98,6 +98,7 @@ func workerCmd() *cobra.Command {
 	cmd.Flags().DurationVar(&opts.SlotIdle, "slot-idle", cluster.DefaultSlotIdle, "how long a released extra RPC server is kept")
 	cmd.Flags().StringVar(&opts.BlobDir, "blob-dir", "", "directory of the model files of native runners (default <user cache dir>/ollama-cluster/blobs)")
 	cmd.Flags().Uint64Var(&opts.BlobKeepFree, "blob-keep-free", 10<<30, "bytes of disk the model file cache leaves free, evicting unused files")
+	cmd.Flags().IntVar(&opts.MaxRunners, "max-runners", 4, "models the worker runs itself at most, one llama-server each")
 	return cmd
 }
 

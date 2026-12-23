@@ -55,6 +55,21 @@ intentionally skipped so a developer can iterate on a local llama.cpp tree.
   unloads) and was down for the 2 s until its supervisor started the RPC
   server again, so the model loaded next stayed off the worker. Applies on
   b12257. Drop it once upstream has the same fix.
+- `005-offline-no-remote-media.patch` - `handle_media` in
+  `tools/server/server-common.cpp` refuses `http(s)://` media URLs when
+  llama-server runs with `--offline`. Upstream downloads any `http` URL found
+  in an `image_url`, `input_audio` or video part of a chat request (and in
+  rerank images) through `common_remote_get_content`, which ignores
+  `--offline`. The cluster worker serves its `llama-server --offline` to peers
+  on the cable or LAN, so any peer could make it fetch arbitrary URLs; the head
+  only ever sends `data:` URLs or base64. The patch adds an `offline` argument
+  to `handle_media` (an `offline` field in `server_chat_params`, filled from
+  `common_params::offline`; the rerank path passes `params.offline`; the
+  decision endpoint, which already accepts only data, passes `true`) and throws
+  `invalid_argument` ("remote media URLs are not fetched in offline mode")
+  before any download. `data:`, base64 and `file://` with `--media-path` are
+  unchanged, and so is everything without `--offline`. Applies on b12257. Drop
+  it once upstream honours `--offline` for remote media.
 - `compat.cmake` - CMake glue that invokes the shared
   `cmake/apply-git-patches.cmake` idempotent applier (used by
   `llama/server/CMakeLists.txt`) for every `*.patch` under

@@ -4,6 +4,10 @@ package worker
 
 import "golang.org/x/sys/windows"
 
+// openNoFollow is 0 here: Windows has no such open flag, and the Lstat
+// checks before every open refuse a link already.
+const openNoFollow = 0
+
 // diskFree reports the bytes the current user may still write on the volume
 // that holds dir, which honours disk quotas.
 func diskFree(dir string) (uint64, error) {
