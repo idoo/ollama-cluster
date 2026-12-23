@@ -131,6 +131,13 @@ type Worker struct {
 
 	// Disabled keeps the worker configured but unused.
 	Disabled bool `json:"disabled,omitempty"`
+
+	// OS and Arch are the system of the worker as Go names them ("linux" or
+	// "darwin", "arm64" or "amd64"). 'add' records them so that 'remove',
+	// 'upgrade' and 'doctor' send scripts for that system and copy a build
+	// for it. Empty OS means linux: workers added before these fields.
+	OS   string `json:"os,omitempty"`
+	Arch string `json:"arch,omitempty"`
 }
 
 // Location is a directory holding Hugging Face repository copies. Locations
@@ -212,6 +219,14 @@ func (w Worker) Label() string {
 		return w.Name
 	}
 	return w.Addr
+}
+
+// System is the operating system of the worker, "linux" when not recorded.
+func (w Worker) System() string {
+	if w.OS == "" {
+		return "linux"
+	}
+	return w.OS
 }
 
 // WorkerByEndpoint returns the active worker with the RPC endpoint ep.

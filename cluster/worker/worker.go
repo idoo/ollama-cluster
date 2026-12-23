@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -86,6 +87,13 @@ type slot struct {
 	idleSince time.Time
 	stopping  bool
 
+	// servingSince is when the RPC server printed its transport line, right
+	// before it binds the port; zero while it starts or after it exited.
+	// accepted and closed count its client connections. They replace
+	// /proc/net/tcp where there is none (macOS).
+	servingSince     time.Time
+	accepted, closed int
+
 	cancel context.CancelFunc
 }
 
@@ -111,6 +119,9 @@ func newWorker(opts Options) *Worker {
 		ports:   cluster.SlotPorts(opts.RPCPort, opts.StatusPort, opts.MaxSlots),
 		sockets: rpcSockets,
 		now:     time.Now,
+	}
+	if runtime.GOOS != "linux" {
+		w.sockets = w.outputSockets
 	}
 	w.run = w.runServer
 	w.slots = []*slot{{index: 0, port: opts.RPCPort}}
@@ -194,7 +205,14 @@ func (w *Worker) runOnce(ctx context.Context) error {
 		return err
 	}
 	if len(devices) == 0 {
-		return errors.New("no GPU found by the RPC backend (check the NVIDIA driver and --gpus all)")
+		// llama-server --list-devices never prints the CPU, while
+		// ggml-rpc-server serves it when no accelerator exists: a CPU-only
+		// worker lends its system memory
+		total, avail, ok := cluster.SystemMemory()
+		if !ok {
+			return errors.New("llama-server --list-devices found no GPU and the system memory cannot be read here; check the GPU driver, and in a container the GPU devices passed to it")
+		}
+		devices = []cluster.RemoteDevice{{Name: "CPU", Description: fmt.Sprintf("CPU, %d threads", runtime.NumCPU()), TotalMemory: total, FreeMemory: avail}}
 	}
 	markIntegrated(devices)
 	w.mu.Lock()
@@ -230,10 +248,15 @@ func (w *Worker) runServer(ctx context.Context, s *slot) error {
 	}
 
 	// The RPC server prints with printf; line buffering keeps its log and
-	// transport line timely when stdout is a pipe.
+	// transport line timely when stdout is a pipe. Not on macOS: GNU stdbuf
+	// there injects a library with DYLD_INSERT_LIBRARIES, which a signed
+	// hardened-runtime server refuses, and the lines we parse go to stderr,
+	// which is unbuffered anyway.
 	name, cmdArgs := exe, args
-	if stdbuf, err := exec.LookPath("stdbuf"); err == nil {
-		name, cmdArgs = stdbuf, append([]string{"-oL", exe}, args...)
+	if runtime.GOOS != "darwin" {
+		if stdbuf, err := exec.LookPath("stdbuf"); err == nil {
+			name, cmdArgs = stdbuf, append([]string{"-oL", exe}, args...)
+		}
 	}
 	cmd := exec.CommandContext(ctx, name, cmdArgs...)
 	cmd.WaitDelay = 5 * time.Second
@@ -280,6 +303,17 @@ func (w *Worker) readOutput(r io.Reader, s *slot) (lastLine string) {
 		if key, value, ok := strings.Cut(line, ":"); ok && strings.TrimSpace(key) == "transport" {
 			w.mu.Lock()
 			w.status.Transport = strings.TrimSpace(value)
+			s.servingSince = w.now()
+			w.mu.Unlock()
+		}
+		switch strings.TrimSpace(line) {
+		case "Accepted client connection":
+			w.mu.Lock()
+			s.accepted++
+			w.mu.Unlock()
+		case "Client connection closed":
+			w.mu.Lock()
+			s.closed++
 			w.mu.Unlock()
 		}
 		if link.update(line) {
@@ -291,18 +325,26 @@ func (w *Worker) readOutput(r io.Reader, s *slot) (lastLine string) {
 			w.mu.Unlock()
 		}
 	}
+	// the output ends when the server exits
+	w.mu.Lock()
+	s.servingSince = time.Time{}
+	s.accepted, s.closed = 0, 0
+	w.mu.Unlock()
 	return lastLine
 }
 
-// rdmaProbed matches the RPC server line printed when a client offers RDMA:
+// rdmaProbed matches the RPC server line printed when a client offers RDMA,
+// from the Linux verbs transport or the Apple Thunderbolt one:
 //
 //	RDMA probed: dev=rocep1s0f0 gid=3 RoCEv2 qpn=4812 inline=316
-var rdmaProbed = regexp.MustCompile(`^RDMA probed: dev=(\S+) gid=\d+\s*(\S*)\s+qpn=`)
+//	RDMA(Apple/UC) probed: dev=rdma_en2 port=1 gid=1 qpn=37 lid=0 mtu=4096 ring=32 x 64 KiB
+var rdmaProbed = regexp.MustCompile(`^RDMA(\(Apple/UC\))? probed: dev=(\S+)(?: port=\d+)? gid=\d+\s*(\S*)\s+qpn=`)
 
 // rdmaActivated matches the line printed when the connection switched to RDMA:
 //
 //	RDMA activated: qpn=4812->4927 mtu=1024 rx_depth=24
-var rdmaActivated = regexp.MustCompile(`^RDMA activated: .*\bmtu=(\d+)`)
+//	RDMA(Apple/UC) activated: qpn=37->41 mtu=4096 rx_depth=32
+var rdmaActivated = regexp.MustCompile(`^RDMA(?:\(Apple/UC\))? activated: .*\bmtu=(\d+)`)
 
 // linkState follows the per-connection transport negotiation in the RPC
 // server output. A connection starts on TCP and moves to RDMA only when the
@@ -322,7 +364,10 @@ func (l *linkState) update(line string) bool {
 		l.label = "TCP"
 	case rdmaProbed.MatchString(line):
 		m := rdmaProbed.FindStringSubmatch(line)
-		l.dev, l.mode = m[1], m[2]
+		l.dev, l.mode = m[2], m[3]
+		if m[1] != "" {
+			l.mode = "Thunderbolt"
+		}
 	case rdmaActivated.MatchString(line):
 		m := rdmaActivated.FindStringSubmatch(line)
 		parts := []string{}
@@ -336,6 +381,8 @@ func (l *linkState) update(line string) bool {
 		l.label = "RDMA (" + strings.Join(parts, ", ") + ")"
 	case strings.HasPrefix(line, "RDMA activate failed"):
 		l.label = "TCP (RDMA activation failed)"
+	case strings.Contains(line, "peer does not support RDMA"):
+		l.label = "TCP (peer without RDMA)"
 	}
 	return l.label != before
 }
@@ -345,8 +392,9 @@ func (l *linkState) update(line string) bool {
 //	CUDA0: NVIDIA GB10 (122502 MiB, 117431 MiB free)
 var deviceLine = regexp.MustCompile(`^\s+(\S+):\s+(.+?)\s+\((\d+)\s+MiB,\s+(\d+)\s+MiB\s+free\)`)
 
-// listDevices asks llama-server from the same build which GPUs the backends
-// see; the RPC server exposes the same non-CPU devices.
+// listDevices asks llama-server from the same build which devices the
+// backends see; the RPC server exposes the same non-CPU devices. The CPU is
+// never listed (see runOnce).
 func listDevices(ctx context.Context, libDirs []string) ([]cluster.RemoteDevice, error) {
 	exe, err := llm.FindLlamaServer()
 	if err != nil {
@@ -368,7 +416,7 @@ func parseDevices(out string) []cluster.RemoteDevice {
 	var devices []cluster.RemoteDevice
 	for _, line := range strings.Split(out, "\n") {
 		m := deviceLine.FindStringSubmatch(line)
-		if m == nil || strings.HasPrefix(m[1], "CPU") || strings.HasPrefix(m[1], "BLAS") {
+		if m == nil || strings.HasPrefix(m[1], "BLAS") || strings.HasPrefix(m[1], "CPU") {
 			continue
 		}
 		total, _ := strconv.ParseUint(m[3], 10, 64)
@@ -391,16 +439,20 @@ func lastNonEmpty(s string) string {
 	return strings.TrimSpace(lines[len(lines)-1])
 }
 
-// markIntegrated flags devices whose memory is the system memory (GB10 and
-// other unified-memory GPUs). Their free memory is read live from the system.
+// markIntegrated flags devices whose memory is the system memory (GB10,
+// Apple silicon and other unified-memory GPUs, and a CPU device). Their free
+// memory is read live from the system. Metal reports only its working set
+// (about 70 % of the RAM), so it is recognised by name.
 func markIntegrated(devices []cluster.RemoteDevice) {
 	total, _, ok := cluster.SystemMemory()
-	if !ok {
-		return
-	}
 	for i := range devices {
 		d := devices[i].TotalMemory
-		if d > total*85/100 && d < total*115/100 {
+		switch {
+		case runtime.GOOS == "darwin" && strings.HasPrefix(devices[i].Name, "MTL"):
+			devices[i].Integrated = true
+		case strings.HasPrefix(devices[i].Name, "CPU"):
+			devices[i].Integrated = true
+		case ok && d > total*85/100 && d < total*115/100:
 			devices[i].Integrated = true
 		}
 	}
@@ -627,24 +679,71 @@ func (w *Worker) snapshot() cluster.WorkerStatus {
 			}
 		}
 	}
+	refreshDiscreteFree(st.Devices, cluster.DiscreteFree(context.Background()))
 	st.GPU = cluster.ReadGPU(context.Background())
 	return st
 }
 
-// gpuLibDir picks the GPU backend directory the RPC server should load, the
-// same way discovery does on the main node: OLLAMA_LLM_LIBRARY if set, else
-// the newest CUDA runner present.
+// refreshDiscreteFree sets the live free memory of discrete GPUs, matching
+// the devices of a backend ("CUDA0", "CUDA1", ...) with the readings of its
+// vendor tool by order. A backend whose device count differs keeps the
+// startup values.
+func refreshDiscreteFree(devices []cluster.RemoteDevice, free map[string][]uint64) {
+	for prefix, values := range free {
+		var idx []int
+		for i, d := range devices {
+			if !d.Integrated && strings.HasPrefix(d.Name, prefix) {
+				idx = append(idx, i)
+			}
+		}
+		if len(idx) != len(values) {
+			continue
+		}
+		for n, i := range idx {
+			devices[i].FreeMemory = min(values[n], devices[i].TotalMemory)
+		}
+	}
+}
+
+// gpuLibraries are the GPU backend directories of a Linux build, in the order
+// discovery on the main node prefers them.
+var gpuLibraries = []string{"cuda_v13", "cuda_v12", "rocm_v7_2", "rocm_v7_1", "vulkan", "cuda_jetpack6", "cuda_jetpack5"}
+
+// gpuLibDir picks the GPU backend directory the RPC server should load:
+// OLLAMA_LLM_LIBRARY if set, else the first present one of gpuLibraries.
+// macOS builds link Metal statically and have none.
 func gpuLibDir() string {
 	if lib := os.Getenv("OLLAMA_LLM_LIBRARY"); lib != "" {
 		return filepath.Join(ml.LibOllamaPath, lib)
 	}
-	for _, name := range []string{"cuda_v13", "cuda_v12", "rocm_v7_2", "vulkan"} {
+	for _, name := range gpuLibraries {
 		dir := filepath.Join(ml.LibOllamaPath, name)
 		if matches, _ := filepath.Glob(filepath.Join(dir, "libggml-*")); len(matches) > 0 {
 			return dir
 		}
 	}
 	return ""
+}
+
+// listenSettle is how long after its transport line an RPC server counts as
+// listening when there is no /proc to look at: it binds the port right after
+// printing that line, and exits with "Failed to create server socket" when
+// that fails.
+const listenSettle = 200 * time.Millisecond
+
+// outputSockets reports the sockets of the slot on port from its own output:
+// listening once the server printed its transport line a moment ago and still
+// runs, and the clients it accepted and has not closed. An RPC server serves
+// one client at a time, so this is exact. w.mu must be held.
+func (w *Worker) outputSockets(port int) (listening bool, clients int) {
+	for _, s := range w.slots {
+		if s.port != port || s.servingSince.IsZero() {
+			continue
+		}
+		clients = max(s.accepted-s.closed, 0)
+		return clients > 0 || w.now().Sub(s.servingSince) >= listenSettle, clients
+	}
+	return false, 0
 }
 
 // rpcSockets reads /proc/net/tcp{,6} and reports whether the RPC port is

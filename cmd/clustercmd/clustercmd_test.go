@@ -30,8 +30,11 @@ func TestFindLink(t *testing.T) {
 	}
 
 	l, ok := findLink(local, remote, "", false)
-	if !ok || l.Remote.Addr.String() != "10.100.48.2" || l.Local.Addr.String() != "10.100.48.1" {
+	if !ok || l.Remote.Addr.String() != "10.100.48.2" || l.Local.Addr.String() != "10.100.48.1" || l.Kind != linkRDMA {
 		t.Fatalf("auto: %+v %v", l, ok)
+	}
+	if l.Describe() != "RDMA rocep1s0f0 <-> rocep1s0f0" {
+		t.Fatalf("describe: %s", l.Describe())
 	}
 	l, ok = findLink(local, remote, "10.100.49.2", false)
 	if !ok || l.Local.Addr.String() != "10.100.49.1" {
@@ -40,11 +43,33 @@ func TestFindLink(t *testing.T) {
 	if _, ok := findLink(local, remote, "192.168.5.61", false); ok {
 		t.Fatal("LAN address must be refused without allowLAN")
 	}
-	if l, ok := findLink(local, remote, "192.168.5.61", true); !ok || l.Local.Addr.String() != "192.168.5.60" {
+	if l, ok := findLink(local, remote, "192.168.5.61", true); !ok || l.Local.Addr.String() != "192.168.5.60" || l.Kind != linkLAN {
 		t.Fatalf("allowLAN: %+v %v", l, ok)
 	}
 	if _, ok := findLink(local[:1], remote, "", false); ok {
 		t.Fatal("no cable must be refused")
+	}
+
+	// Two Macs: Wi-Fi plus a Thunderbolt cable without RDMA. The cable wins
+	// over the LAN even with allowLAN, and needs no flag.
+	tbL, tbR := iface("en2", "10.0.7.1/24", ""), iface("en1", "10.0.7.2/24", "")
+	tbL.Port, tbR.Port = portThunderbolt, portThunderbolt
+	macL := []netIf{iface("en0", "192.168.1.6/24", ""), tbL}
+	macR := []netIf{iface("en0", "192.168.1.14/24", ""), tbR}
+	if l, ok := findLink(macL, macR, "", true); !ok || l.Kind != linkDirect || l.Remote.Name != "en1" || l.Describe() != "Thunderbolt, TCP (no RDMA)" {
+		t.Fatalf("thunderbolt: %+v %v", l, ok)
+	}
+	// Apple RDMA over Thunderbolt 5 beats the plain cable.
+	rL, rR := iface("en3", "10.0.8.1/24", "rdma_en3"), iface("en3", "10.0.8.2/24", "rdma_en3")
+	rL.Port, rR.Port = portThunderbolt, portThunderbolt
+	if l, ok := findLink(append(macL, rL), append(macR, rR), "", false); !ok || l.Kind != linkRDMA || l.Describe() != "RDMA rdma_en3 <-> rdma_en3" {
+		t.Fatalf("apple rdma: %+v %v", l, ok)
+	}
+	if l, ok := findLink(macL[:1], macR[:1], "", false); ok {
+		t.Fatalf("Wi-Fi only must be refused without allowLAN: %+v", l)
+	}
+	if l, ok := findLink(macL[:1], macR[:1], "", true); !ok || l.Kind != linkLAN || l.Describe() != "local network, no RDMA (--allow-lan)" {
+		t.Fatalf("Wi-Fi with allowLAN: %+v %v", l, ok)
 	}
 }
 
@@ -122,7 +147,13 @@ func TestImportFollowsLinkChain(t *testing.T) {
 		t.Fatalf("scan: %+v %v", repos, err)
 	}
 	f := repos[0].files[0]
-	if f.sha != sha || f.blob != shared || f.done || f.path != "Q4/m.gguf" {
+	// The scan resolves links; on macOS the temp dir itself is behind one
+	// (/var -> /private/var).
+	wantBlob, err := filepath.EvalSymlinks(shared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.sha != sha || f.blob != wantBlob || f.done || f.path != "Q4/m.gguf" {
 		t.Fatalf("file: %+v", f)
 	}
 

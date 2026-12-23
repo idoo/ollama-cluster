@@ -35,10 +35,10 @@ func Command() *cobra.Command {
 		Use:     "cluster",
 		Aliases: []string{"cl"},
 		Short:   "Use the memory of a second machine and manage model copies",
-		Long: `Attach a second machine (e.g. a second DGX Spark on a direct cable) to this
-Ollama. The second machine runs only a small worker; this Ollama keeps one
-address, one model list and the same API, and splits models that do not fit
-here across both machines.
+		Long: `Attach a second machine (another Linux machine with any GPU, or a Mac over
+Thunderbolt or the local network) to this Ollama. The second machine runs
+only a small worker; this Ollama keeps one address, one model list and the
+same API, and splits models that do not fit here across both machines.
 
 Models from Hugging Face can be kept as plain repository copies in several
 locations, ordered from the fastest; Ollama links to the best copy.

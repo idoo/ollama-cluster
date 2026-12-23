@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"runtime"
 	"slices"
 	"strconv"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/ollama/ollama/format"
@@ -172,6 +174,9 @@ func ProbeWorker(ctx context.Context, w Worker) (*WorkerStatus, error) {
 	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
+		if localNetworkBlocked(runtime.GOOS, err) {
+			return nil, &LocalNetworkError{Worker: w, Err: err}
+		}
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -186,12 +191,52 @@ func ProbeWorker(ctx context.Context, w Worker) (*WorkerStatus, error) {
 	return &st, nil
 }
 
+// localNetworkBlocked reports whether a failed connection is macOS Local
+// Network privacy at work: the system refuses outgoing connections to LAN
+// and link-local addresses from a process without that permission with
+// "no route to host".
+func localNetworkBlocked(goos string, err error) bool {
+	return goos == "darwin" && errors.Is(err, syscall.EHOSTUNREACH)
+}
+
+// LocalNetworkError means macOS Local Network privacy blocks this process
+// from the worker. Listening needs no permission, connecting out does, so it
+// hits the main Ollama and the ollama cluster command, not the worker.
+type LocalNetworkError struct {
+	Worker Worker
+	Err    error
+}
+
+func (e *LocalNetworkError) Error() string {
+	return e.Problem() + " " + e.Fix()
+}
+
+func (e *LocalNetworkError) Unwrap() error { return e.Err }
+
+// Problem is the one sentence explanation.
+func (e *LocalNetworkError) Problem() string {
+	return fmt.Sprintf("macOS Local Network privacy blocks this process from reaching worker %s at %s (%v).", e.Worker.Label(), e.Worker.Addr, e.Err)
+}
+
+// Fix lists the three ways around it.
+func (e *LocalNetworkError) Fix() string {
+	return fmt.Sprintf("Allow the program in System Settings > Privacy & Security > Local Network; "+
+		"or run it from Terminal.app, over SSH or as a LaunchDaemon; "+
+		"or run `sudo defaults write com.apple.network.local-network AllowedEthernetLocalNetworkAddresses -array \"%s/32\"` "+
+		"(AllowedWiFiLocalNetworkAddresses on Wi-Fi, macOS 15.5 or later) and restart the Mac.", e.Worker.Addr)
+}
+
 // CheckWorker probes a worker and decides whether this server can use it.
 func CheckWorker(ctx context.Context, w Worker) WorkerCheck {
 	c := WorkerCheck{Worker: w}
 
 	st, err := ProbeWorker(ctx, w)
 	if err != nil {
+		var lne *LocalNetworkError
+		if errors.As(err, &lne) {
+			c.Problem, c.Fix = lne.Problem(), lne.Fix()
+			return c
+		}
 		c.Problem = fmt.Sprintf("worker %s does not answer on %s (%v). Check that it is powered on and the direct cable is connected.", w.Label(), w.StatusAddr(), err)
 		c.Fix = "ollama cluster doctor"
 		return c

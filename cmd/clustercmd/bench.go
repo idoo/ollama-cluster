@@ -436,7 +436,7 @@ func printBench(w io.Writer, ppTokens, tgTokens, repeat int, runs []benchRun) {
 // hardwareLabel names the machines for the result, e.g.
 // "2 x NVIDIA GB10 (gx10-8c60 + gx10-bf3f)".
 func hardwareLabel(ctx context.Context, m *mainOllama) string {
-	name, _, _ := localGPU(ctx)
+	name := localFacts(ctx).GPU
 	if name == "" {
 		name = "this machine"
 	}

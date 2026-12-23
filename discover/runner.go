@@ -266,8 +266,10 @@ func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.
 		bootstrapped = true
 	} else {
 		if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
-			// metal never updates free VRAM
-			return append([]ml.DeviceInfo{}, devices...)
+			// metal never updates free VRAM; the workers still have to be
+			// rechecked, or a Mac main Ollama loses them after the first
+			// discovery
+			return append(append([]ml.DeviceInfo{}, devices...), cluster.Devices(ctx)...)
 		}
 
 		slog.Debug("refreshing free memory")

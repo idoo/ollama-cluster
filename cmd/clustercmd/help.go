@@ -28,36 +28,51 @@ var helpTexts = map[string]helpText{
 		long: `Check this machine before attaching a second one. Changes nothing.
 
 Reports the Ollama version and where it runs (Docker container or service),
-whether the build supports a second machine, the GPU and driver, the direct
-cable interfaces (with RDMA) and the model locations. Every problem comes with
-one sentence and the command that fixes it.`,
+whether the build supports a second machine, the GPU and its backend (CUDA,
+ROCm, Vulkan, Metal or none), the direct link interfaces (a cable between two
+NVIDIA machines with RDMA, Thunderbolt between two Macs) and the model
+locations. Every problem comes with one sentence and the command that fixes
+it. Without a direct cable, Ethernet or Wi-Fi works too, only slower.`,
 		example: `  ollama cluster init`,
 	},
 	"add": {
 		group: "machines",
-		long: `Attach a second machine to this Ollama.
+		long: `Attach a second machine to this Ollama: another Linux box with any GPU
+(CUDA, ROCm, Vulkan or CPU only) or a Mac with Apple Silicon, ideally on a
+direct cable (a network cable with RDMA, or Thunderbolt between two Macs).
 
 What it does, in order:
-  1. checks both machines (GPU, driver, memory, disk, Docker, the direct
-     cable and RDMA) and stops before changing anything if something is wrong,
-  2. copies the cluster image to the second machine (once per build),
-  3. starts the worker there: the RPC server listening only on the cable
+  1. checks both machines (OS, GPU, memory, disk, Docker, the direct link
+     and RDMA) and stops before changing anything if something is wrong,
+  2. copies the cluster image or this Ollama build to the second machine
+     (once per build); for a worker with another OS or architecture (a Mac
+     head with a Linux worker, or back) pass its build with --package, made
+     by scripts/build_cluster_linux.sh or scripts/build_cluster_darwin.sh,
+  3. starts the worker there: the RPC server listening only on the link
      address, plus a small status server,
-  4. recreates the Ollama container with what the cluster needs (cluster
-     image, host networking on the same port, /dev/infiniband, unlimited
-     locked memory, OLLAMA_CONTEXT_LENGTH when none is set, the model
-     locations); the old settings are saved to ~/.ollama-cluster/backups/
-     first and Ollama restarts only after you confirm (or with --yes),
-  5. loads a small model split across both machines as a test.
+  4. on a Docker head, recreates the Ollama container with what the cluster
+     needs (cluster image, host networking on the same port, /dev/infiniband,
+     unlimited locked memory, OLLAMA_CONTEXT_LENGTH when none is set, the
+     model locations); the old settings are saved to
+     ~/.ollama-cluster/backups/ first and Ollama restarts only after you
+     confirm (or with --yes),
+  5. limits the worker's ports to this machine with the worker's firewall
+     (iptables or nft on Linux, pf on macOS) and, on a Mac, makes sure the
+     Application Firewall lets the worker accept connections,
+  6. loads a small model split across both machines as a test.
 
 Running it again finishes an interrupted run or confirms that everything is
 set. Applications keep using the same address and port. Undo with
 'ollama cluster remove'.
 
 The worker runs in Docker when Docker is available on the second machine and
-Ollama here runs in Docker; otherwise as a systemd user service (--mode).`,
+Ollama here runs in Docker; otherwise natively (--mode): a systemd user
+service on Linux, a LaunchAgent on macOS (it needs a logged-in user, so turn
+on automatic login and keep the Mac from sleeping).`,
 		example: `  ollama cluster add jarek@10.100.48.2
   ollama cluster add jarek@10.100.48.2 --image ollama-cluster:0.40.3-cluster
+  ollama cluster add admin@10.100.49.2 --mode native   # a Mac worker on a Thunderbolt cable
+  ollama cluster add jarek@10.100.48.2 --package dist/ollama-cluster-linux-arm64.tgz   # Mac head, Linux worker
   ollama cluster add jarek@10.100.48.2 --context 0 --yes   # keep the context unlimited, no question`,
 	},
 	"upgrade": {
@@ -81,10 +96,11 @@ first if a model may be in use.`,
 		group: "machines",
 		long: `Detach the second machine and restore Ollama as it was before 'add'.
 
-Stops and removes the worker (container or service) and its firewall rule,
-removes it from the configuration and recreates the Ollama container from the
-first backup in ~/.ollama-cluster/backups/: the original image, network,
-ports, environment and volumes. Models and repository copies stay on disk.`,
+Stops and removes the worker (container, systemd user service or LaunchAgent)
+and its firewall rule, removes it from the configuration and, on a Docker
+head, recreates the Ollama container from the first backup in
+~/.ollama-cluster/backups/: the original image, network, ports, environment
+and volumes. Models and repository copies stay on disk.`,
 		example: `  ollama cluster remove
   ollama cluster remove --yes`,
 	},
@@ -94,9 +110,10 @@ ports, environment and volumes. Models and repository copies stay on disk.`,
 normally never run it by hand.
 
 The worker starts ggml-rpc-server from the same build, listening only on the
-direct cable address (--addr), restarts it when it exits, and answers on the
-status port with its version, llama.cpp build, devices, free memory,
-connected clients and transport. The RPC server has no authentication.`,
+link address (--addr), restarts it when it exits, and answers on the status
+port with its version, llama.cpp build, devices (CUDA, ROCm, Vulkan, Metal or
+CPU), free memory, connected clients and transport. The RPC server has no
+authentication, so 'add' limits its ports to the head with the firewall.`,
 		example: `  ollama cluster worker --addr 10.100.48.2`,
 	},
 	"status": {
@@ -166,9 +183,11 @@ Checks: Ollama answers and runs a cluster build; the container (image with
 RPC, host networking, /dev/infiniband, locked memory, context limit); every
 location is available and visible to Ollama; model links point at reachable
 files; the worker answers, runs the same build, its transport (RDMA or TCP)
-and restarts; other GPU processes and model servers on the worker; the
-firewall rule; how often a model loaded only here in the last 24 hours
-because the worker was not usable.
+and restarts (Docker, systemd or launchd); other GPU processes and model
+servers on the worker; the firewall rule (iptables, nft or pf) and, on a Mac
+worker, the Application Firewall; macOS Local Network privacy when this Mac
+cannot open connections to the worker; how often a model loaded only here in
+the last 24 hours because the worker was not usable (Docker heads only).
 
 --fix repairs what is safe to repair: it relinks every model to the best
 reachable copy. Nothing else is changed.`,

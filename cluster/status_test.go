@@ -3,11 +3,16 @@ package cluster
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -93,5 +98,51 @@ func TestTransportLabel(t *testing.T) {
 		if got := c.st.TransportLabel(); got != c.want {
 			t.Errorf("TransportLabel(%+v) = %q, want %q", c.st, got, c.want)
 		}
+	}
+}
+
+func TestLocalNetworkBlocked(t *testing.T) {
+	// what net/http returns when macOS refuses the connection
+	err := &url.Error{Op: "Get", URL: "http://10.100.48.2:50053/v1/status", Err: &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.EHOSTUNREACH)}}
+	if !localNetworkBlocked("darwin", err) {
+		t.Fatal("EHOSTUNREACH on darwin not recognised")
+	}
+	if localNetworkBlocked("linux", err) {
+		t.Fatal("EHOSTUNREACH on linux is a real routing problem, not privacy")
+	}
+	if localNetworkBlocked("darwin", &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}) {
+		t.Fatal("connection refused is not Local Network privacy")
+	}
+
+	lne := &LocalNetworkError{Worker: Worker{Name: "air", Addr: "10.100.48.2"}, Err: err}
+	if !errors.Is(lne, syscall.EHOSTUNREACH) {
+		t.Fatal("LocalNetworkError must unwrap to the cause")
+	}
+	if !strings.Contains(lne.Problem(), "Local Network") || !strings.Contains(lne.Fix(), `-array "10.100.48.2/32"`) {
+		t.Fatalf("problem %q fix %q", lne.Problem(), lne.Fix())
+	}
+}
+
+func TestParseIoregUtil(t *testing.T) {
+	out := `+-o AGXAcceleratorG13X  <class AGXAcceleratorG13X, id 0x100000aa5, registered, matched, active, busy 0 (161801 ms), retain 78>
+    {
+      "PerformanceStatistics" = {"In use system memory (driver)"=0,"Alloc system memory"=4531765248,"Tiler Utilization %"=92,"recoveryCount"=0,"lastRecoveryTime"=0,"Renderer Utilization %"=92,"TiledSceneBytes"=4915200,"Device Utilization %"=94,"SplitSceneCount"=0,"Allocated PB Size"=128712704,"In use system memory"=1829617664}
+    }
+`
+	if util, ok := parseIoregUtil(out); !ok || util != 94 {
+		t.Fatalf("got %v %v, want 94", util, ok)
+	}
+	if _, ok := parseIoregUtil("+-o IOAccelerator\n"); ok {
+		t.Fatal("no statistics must report nothing")
+	}
+}
+
+func TestParseNvidiaFree(t *testing.T) {
+	if got := parseNvidiaFree("0, 80000\n1, 1024\n"); len(got) != 2 || got[0] != 80000<<20 || got[1] != 1024<<20 {
+		t.Fatalf("got %v", got)
+	}
+	// GB10 and other unified-memory GPUs have no own free memory
+	if got := parseNvidiaFree("0, [N/A]\n"); got != nil {
+		t.Fatalf("got %v, want nil", got)
 	}
 }

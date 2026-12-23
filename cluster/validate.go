@@ -3,8 +3,10 @@ package cluster
 import (
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -56,25 +58,78 @@ func (w Worker) Validate() error {
 	if w.Image != "" && !imageRef.MatchString(w.Image) {
 		return fmt.Errorf("worker %s: %q is not a Docker image name", label, w.Image)
 	}
+	switch w.OS {
+	case "", "linux", "darwin":
+	default:
+		return fmt.Errorf("worker %s: os must be linux or darwin, got %q", label, w.OS)
+	}
+	switch w.Arch {
+	case "", "amd64", "arm64":
+	default:
+		return fmt.Errorf("worker %s: arch must be amd64 or arm64, got %q", label, w.Arch)
+	}
 	return nil
 }
 
-// A location is mounted into the Ollama container read-write, so system
-// directories are refused: these ones with everything below them, and
-// systemRoots themselves.
-var (
-	systemTrees = []string{"/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root/.ssh", "/sbin", "/sys", "/usr", "/var/lib/docker", "/var/run"}
-	systemRoots = []string{"/", "/home", "/root", "/run", "/var", "/var/lib"}
-)
+// A location is mounted into the Ollama container read-write (or read by a
+// native Ollama), so system directories are refused: the trees with
+// everything below them, the roots themselves.
+func systemTrees(goos, home string) []string {
+	if goos == "darwin" {
+		// /etc and /var are listed as well as their /private targets: the
+		// last part of a path may be a symlink out of them (docker.sock)
+		trees := []string{"/System", "/Library", "/Applications", "/private/etc", "/private/var", "/etc", "/var", "/cores", "/opt/homebrew",
+			"/bin", "/sbin", "/usr", "/dev"}
+		if home != "" {
+			trees = append(trees, filepath.Join(home, "Library"))
+		}
+		return trees
+	}
+	return []string{"/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root/.ssh", "/sbin", "/sys", "/usr", "/var/lib/docker", "/var/run"}
+}
+
+func systemRoots(goos string) []string {
+	if goos == "darwin" {
+		return []string{"/", "/Users", "/Volumes", "/private"}
+	}
+	return []string{"/", "/home", "/root", "/run", "/var", "/var/lib"}
+}
+
+// isSystemDir reports whether path is a system directory. On a Mac /etc,
+// /var and /tmp are symlinks into /private, so the path is also checked with
+// symlinks resolved in its deepest existing parent.
+func isSystemDir(path, goos, home string) bool {
+	trees, roots := systemTrees(goos, home), systemRoots(goos)
+	hit := func(p string) bool {
+		return slices.Contains(roots, p) || slices.ContainsFunc(trees, func(d string) bool { return p == d || strings.HasPrefix(p, d+"/") })
+	}
+	return hit(path) || hit(resolveExisting(path))
+}
+
+// resolveExisting resolves symlinks in the deepest existing parent of path
+// and appends the rest unchanged.
+func resolveExisting(path string) string {
+	rest := ""
+	for dir := path; ; dir = filepath.Dir(dir) {
+		if real, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Join(real, rest)
+		}
+		if dir == filepath.Dir(dir) {
+			return path
+		}
+		rest = filepath.Join(filepath.Base(dir), rest)
+	}
+}
 
 // validateLocations checks that locations are absolute, clean paths that can
 // be mounted into a container.
 func validateLocations(locs []Location) error {
+	home, _ := os.UserHomeDir()
 	for _, l := range locs {
 		if !filepath.IsAbs(l.Path) || filepath.Clean(l.Path) != l.Path || strings.ContainsAny(l.Path, ":,\n") {
 			return fmt.Errorf("location %q must be an absolute path without '..', ':', ',' or a trailing '/'", l.Path)
 		}
-		if slices.Contains(systemRoots, l.Path) || slices.ContainsFunc(systemTrees, func(d string) bool { return l.Path == d || strings.HasPrefix(l.Path, d+"/") }) {
+		if isSystemDir(l.Path, runtime.GOOS, home) {
 			return fmt.Errorf("location %q is a system directory", l.Path)
 		}
 	}

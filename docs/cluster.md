@@ -2,7 +2,7 @@
 
 `ollama cluster` lets one Ollama use the GPU memory of a second machine. The second machine runs only a small worker: the ggml RPC server from the same llama.cpp build that Ollama ships. Ollama keeps one address, one model list and the same API. A model that fits on the first machine stays there; a larger one is split across both machines automatically.
 
-It was built and tested on two NVIDIA DGX Spark (ASUS Ascent GX10) connected with a 200 Gb/s direct cable (ConnectX-7, RDMA).
+It was built and tested on two NVIDIA DGX Spark (ASUS Ascent GX10) connected with a 200 Gb/s direct cable (ConnectX-7, RDMA). It also runs on Macs with Apple Silicon (Metal, over Thunderbolt or the LAN), on Linux with CUDA, ROCm, Vulkan or the CPU only, and on mixed pairs: a Mac with a Linux worker, or back.
 
 The same commands also keep GGUF models from Hugging Face as plain repository copies in several locations ordered from the fastest disk, and register them in Ollama without a second copy.
 
@@ -16,10 +16,10 @@ The same commands also keep GGUF models from Hugging Face as plain repository co
 
 ## Requirements
 
-- Two machines with the same NVIDIA GPU and driver major version. Tested: DGX Spark, driver 580, CUDA 13.
-- A direct cable between them with an IPv4 address on both ends in one subnet (e.g. 10.100.48.1/24 and 10.100.48.2/24). Ports with RDMA are detected automatically. A worker on the ordinary LAN is refused unless `--allow-lan` is given: the RPC server has no authentication.
+- Two machines running the same Ollama cluster build (the same llama.cpp RPC protocol). Their GPUs may differ: each side uses its own backend (CUDA, ROCm, Vulkan, Metal or the CPU), and the worker's devices appear to Ollama as RPC GPUs. Tested: two DGX Spark (driver 580, CUDA 13); two Apple Silicon Macs (M1 Max and M1, Metal).
+- A direct link between them with an IPv4 address on both ends in one subnet (e.g. 10.100.48.1/24 and 10.100.48.2/24): a network cable, or a Thunderbolt cable between two Macs. Ports with RDMA are detected automatically. A worker on the ordinary LAN is refused unless `--allow-lan` is given: the RPC server has no authentication.
 - SSH from the first machine to the second (`add` copies your key with `ssh-copy-id` when only a password works).
-- Docker on both machines when Ollama runs in Docker (the worker runs from the same image), otherwise a systemd user service.
+- The worker runs in Docker when Ollama here runs in Docker and the second machine has Docker (the worker runs from the same image). Otherwise it runs natively from a copy of the build in `~/.ollama-cluster/worker`: as a systemd user service on Linux, as a LaunchAgent on macOS.
 
 ## Build the image
 
@@ -54,11 +54,92 @@ ollama cluster add user@10.100.48.2 --image ollama-cluster:0.40.4-cluster
 
 The container settings are saved to `~/.ollama-cluster/backups/` first, and Ollama is restarted only after confirmation (or with `--yes`). Finally a small model is loaded across both machines as a test. Running `add` again finishes an interrupted run or reports that everything is set.
 
-The worker listens only on the cable address. To also drop other hosts on that link, `add` offers a firewall rule on the worker (needs sudo there once):
+The worker listens only on the link address. To also drop other hosts on that link, `add` offers a firewall rule on the worker (needs sudo there once). On Linux it is an iptables rule, or an nft rule where only nftables is installed:
 
 ```sh
 sudo iptables -I INPUT ! -i lo -p tcp -m multiport --dports 50052,50053 ! -s 10.100.48.1 -j DROP
 ```
+
+On a Mac worker it is a pf anchor with the same ports. `ollama cluster doctor` shows the exact command for the worker's system.
+
+## Macs
+
+A Mac with Apple Silicon can be the first machine, the worker, or both. There is no Docker on the Mac side: Ollama and the worker run natively, and the GPU is used through Metal.
+
+### Build
+
+```sh
+scripts/build_cluster_darwin.sh
+CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" scripts/build_cluster_darwin.sh
+```
+
+The script builds Ollama with `ggml-rpc-server` (Metal, with Apple RDMA compiled in) into `dist/ollama-cluster-darwin-arm64/` and `dist/ollama-cluster-darwin-arm64.tgz`. With `CODESIGN_IDENTITY` the binaries are signed with that Developer ID and the hardened runtime; Metal works the same.
+
+### The link
+
+- Thunderbolt cable: give the Thunderbolt port of each Mac a static address in one subnet (System Settings > Network, or `networksetup`). `networksetup -listallhardwareports` lists the ports as "Thunderbolt 1", "Thunderbolt 2", ... (`en1`, `en2`, ...) and "Thunderbolt Bridge" (`bridge0`). TCP over Thunderbolt works with the address on either; RDMA needs the address on the port `enX` itself, with the Thunderbolt Bridge inactive. A self-assigned `169.254.x.x` address changes after a reboot; set a static one.
+- RDMA over Thunderbolt needs macOS 26.2 or later and Thunderbolt 5 on both Macs, and `rdma_ctl enable` run once in Recovery on each. `ibv_devices` lists `rdma_enX`; `ibv_devinfo -d rdma_enX` must show `PORT_ACTIVE`. When both ends support it, the worker log shows `RDMA(Apple/UC) activated`; otherwise the connection stays on TCP. A Mac has at most 10 UC queue pairs.
+- Without a cable, Ethernet or Wi-Fi works with `--allow-lan`, only slower.
+
+### The worker
+
+On a Mac the worker is a LaunchAgent (`com.ollama.cluster-worker`, log in `~/.ollama-cluster/worker.log`). A LaunchAgent runs only while its user is logged in, so on the worker Mac turn on automatic login (System Settings > Users & Groups) and keep it awake:
+
+```sh
+sudo pmset -a sleep 0 disksleep 0
+```
+
+### Application Firewall
+
+The macOS Application Firewall is on by default. A locally built (ad-hoc signed) `ggml-rpc-server` that accepts connections makes macOS ask "Allow incoming connections?" on the worker's screen, and until someone clicks Allow the head hangs ("RPC hello exchange with the server failed"). Two ways out:
+
+- sign the build with a Developer ID (`CODESIGN_IDENTITY` above): with "Automatically allow downloaded signed software" on (the default), the firewall admits it without an exception;
+- or add an exception on the worker; `ollama cluster add` offers it and `ollama cluster doctor` prints it:
+
+```sh
+sudo /usr/libexec/ApplicationFirewall/socketfilterfw --add ~/.ollama-cluster/worker/lib/ollama/ggml-rpc-server --unblockapp ~/.ollama-cluster/worker/lib/ollama/ggml-rpc-server
+```
+
+### Local Network privacy
+
+Since macOS 15, a program that opens a connection to an address on the local network needs the Local Network permission; accepting connections does not. So a Mac worker needs nothing, but on a Mac head Ollama (its llama-server connects to the worker) and the `ollama cluster` command (it asks the worker for its status) do. Without the permission the connection fails with "no route to host", and `ollama cluster status` and `doctor` say so.
+
+Exempt are programs started from Terminal.app or over SSH (and their children), launchd daemons, root and Apple's own tools. Not exempt are LaunchAgents, apps, and programs started from third-party terminal apps. Fixes, one of:
+
+- allow the program in System Settings > Privacy & Security > Local Network (macOS remembers it by its code signature, so an ad-hoc build asks again after each rebuild; a Developer ID build keeps the permission);
+- run Ollama from Terminal.app, over SSH, or as a LaunchDaemon;
+- allow the link's subnet for all programs (macOS 15.5 or later, then restart):
+
+```sh
+sudo defaults write com.apple.network.local-network AllowedEthernetLocalNetworkAddresses -array "10.100.48.0/24"
+sudo defaults write com.apple.network.local-network AllowedWiFiLocalNetworkAddresses -array "10.100.48.0/24"
+```
+
+### Measured over Wi-Fi and a virtual network
+
+Head: MacBook Pro M1 Max 64 GB. Workers: MacBook Air M1 8 GB on the same Wi-Fi, and a Linux VM (OrbStack, Ubuntu 24.04 arm64, CPU only) on the head itself. All TCP, set up with `ollama cluster add --allow-lan`, `qwen2.5:0.5b`, greedy decoding, 48 tokens through `/api/generate`:
+
+| Placement | Generation |
+|---|---:|
+| one machine (M1 Max) | 72 tok/s |
+| split by layers with the Air over Wi-Fi | 22 tok/s |
+| tensor parallel with the Air over Wi-Fi | 0.9 tok/s |
+| split by layers with the Linux VM (CPU) | 18 tok/s |
+
+Every placement produced the same text as the single machine. The drop is the network latency paid on every token (tensor parallelism pays it on every layer); this shows that the split works between a Mac and a Mac or Linux worker, not a recommended setup. Use a direct cable, and RDMA where both ends have it.
+
+## Mixed pairs and other Linux machines
+
+The worker must run the same build as the head, built for its own OS and architecture. When both machines have the same OS and architecture, `add` copies this machine's build (or the cluster image). Otherwise build the worker's package and pass it with `--package` (a directory or a `.tgz` with `bin/ollama` and `lib/ollama`):
+
+```sh
+scripts/build_cluster_linux.sh                     # -> dist/ollama-cluster-linux-<arch>.tgz
+ollama cluster add user@10.100.48.2 --package dist/ollama-cluster-linux-arm64.tgz
+```
+
+On a Mac head with a Linux worker, Docker is not involved: the worker runs as a systemd user service. On a Linux head with a Mac worker, the worker is a LaunchAgent ([Macs](#macs)).
+
+Linux backends: CUDA (NVIDIA, `nvidia-smi`), ROCm (AMD, `amd-smi` or `rocm-smi`), Vulkan (any GPU with a Vulkan driver) or the CPU only. RDMA is used on Linux when the link has an RDMA port (`/dev/infiniband`, ConnectX and similar). The worker's firewall rule uses iptables, or nft where only nftables is installed; with neither, `doctor` warns and the ports stay open on the link.
 
 ## Day to day
 
@@ -248,7 +329,7 @@ Generation and load are the same as on 0.40.3 within the noise, so the merge did
 - One worker holds one split model at a time.
 - Models are split by layers unless tensor parallelism is on for them ([Tensor parallelism](#tensor-parallelism)). `--split-mode row` does not work with RPC devices.
 - With tensor parallelism the worker listens for the RPC server of this machine on its RPC port + 1000 on all addresses while the model loads; the firewall rule of `ollama cluster add` covers these ports together with the RPC ports of all slots and the status port. A rule from an earlier version covers only the first RPC port and the status port; `ollama cluster upgrade` replaces it (asking for sudo on the worker when needed), and `ollama cluster doctor` reports it as outdated and prints the command that replaces it. Loading takes a little longer than split by layers (DeepSeek-V4-Flash 156 GB: 3 min 44 s against 3 min 30 s).
-- The image is built for DGX Spark (arm64, CUDA 13, compute capability 12.1).
+- The Docker image is built for DGX Spark (arm64, CUDA 13, compute capability 12.1); other machines run a native build.
 
 ### Tensor parallel in newer llama.cpp
 

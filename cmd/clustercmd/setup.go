@@ -1,7 +1,6 @@
 package clustercmd
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -20,6 +20,7 @@ import (
 
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cluster"
+	"github.com/ollama/ollama/llm"
 )
 
 const (
@@ -75,32 +76,6 @@ func (m *mainOllama) config() *cluster.Config {
 	return &cluster.Config{}
 }
 
-// localGPU describes the GPU of this machine via nvidia-smi.
-func localGPU(ctx context.Context) (name, driver, cuda string) {
-	out, err := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader").Output()
-	if err == nil {
-		line, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
-		n, d, _ := strings.Cut(line, ",")
-		name, driver = strings.TrimSpace(n), strings.TrimSpace(d)
-	}
-	if out, err := exec.CommandContext(ctx, "nvidia-smi").Output(); err == nil {
-		cuda = cudaVersionFromSMI(string(out))
-	}
-	return name, driver, cuda
-}
-
-func cudaVersionFromSMI(out string) string {
-	_, rest, ok := strings.Cut(out, "CUDA Version:")
-	if !ok {
-		return ""
-	}
-	f := strings.Fields(rest)
-	if len(f) == 0 {
-		return ""
-	}
-	return f[0]
-}
-
 // --- init -------------------------------------------------------------------
 
 func initCmd() *cobra.Command {
@@ -129,23 +104,21 @@ func initCmd() *cobra.Command {
 				r.problem("Cluster", "status unavailable", m.statusErr.Error(), "ollama cluster doctor")
 			}
 
-			if name, driver, cuda := localGPU(ctx); name != "" {
-				r.ok("GPU", fmt.Sprintf("%s, driver %s, CUDA %s", name, driver, cuda))
+			facts := localFacts(ctx)
+			if accel, ok := accelLine(facts); ok {
+				r.ok("GPU", accel)
 			} else {
-				r.problem("GPU", "not found", "nvidia-smi does not answer on this machine.", "check the NVIDIA driver")
+				r.warn("GPU", "none, CPU only",
+					"No CUDA, ROCm, Metal or Vulkan device was found; models run on the CPU here.", "")
 			}
+			initLink(r, facts.Interfaces)
 
-			links := slices.DeleteFunc(localLinkInterfaces(), func(i netIf) bool { return i.RDMADev == "" })
-			if len(links) > 0 {
-				var parts []string
-				for _, l := range links {
-					parts = append(parts, fmt.Sprintf("%s (%s, RDMA)", l.Addr, l.RDMADev))
+			if facts.OS == "darwin" {
+				r.info("macOS", facts.OSVersion+" (RDMA over Thunderbolt needs macOS 26.2 and Thunderbolt 5 on both Macs)")
+				if !facts.SleepOff {
+					r.warn("Sleep", "enabled",
+						"A sleeping Mac drops the cluster and Thunderbolt has no wake-on-LAN.", "sudo pmset -a sleep 0")
 				}
-				r.ok("Direct cable", strings.Join(parts, ", "))
-			} else {
-				r.problem("Direct cable", "not found",
-					"No network port with RDMA has an IPv4 address. Connect the QSFP ports of both machines and give both ends an address on the same subnet.",
-					"ollama cluster init")
 			}
 
 			if m.container != nil {
@@ -190,6 +163,7 @@ type addOptions struct {
 	slotIdle      time.Duration
 	testModel     string
 	noTest        bool
+	pkg           string
 
 	// locationsOnly limits a container update to mounting the locations.
 	locationsOnly bool
@@ -221,84 +195,8 @@ func addCmd() *cobra.Command {
 	f.DurationVar(&o.slotIdle, "slot-idle", 0, fmt.Sprintf("how long a released extra RPC server is kept (default %s)", cluster.DefaultSlotIdle))
 	f.StringVar(&o.testModel, "test-model", "", "model for the final split test (default: the smallest local model)")
 	f.BoolVar(&o.noTest, "no-test", false, "skip the final split test")
+	f.StringVar(&o.pkg, "package", "", "ollama-cluster build for the worker's OS and architecture, a directory or .tgz with bin/ollama and lib/ollama (default: this machine's build when the systems match)")
 	return cmd
-}
-
-// workerFacts is what the worker check script reports.
-type workerFacts struct {
-	Hostname   string
-	GPU        string
-	Driver     string
-	CUDA       string
-	MemTotal   uint64
-	MemAvail   uint64
-	DiskFree   uint64
-	Docker     string
-	NVRuntime  bool
-	Infiniband bool
-	Worker     string // state and image of an existing worker container
-	Interfaces []netIf
-}
-
-const workerFactsScript = `
-echo "hostname=$(hostname)"
-echo "gpu=$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1)"
-echo "driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1)"
-echo "cuda=$(nvidia-smi 2>/dev/null | grep -o 'CUDA Version: [0-9.]*' | awk '{print $3}')"
-echo "memtotal=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)"
-echo "memavail=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)"
-echo "diskfree=$(df -Pk "$HOME" | awk 'NR==2{print $4}')"
-echo "docker=$(docker info --format '{{.ServerVersion}}' 2>/dev/null)"
-echo "nvruntime=$(docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -c nvidia)"
-echo "infiniband=$(test -d /dev/infiniband && echo yes)"
-echo "worker=$(docker inspect ` + workerContainer + ` --format '{{.State.Status}} {{.Image}}' 2>/dev/null)"
-echo "--interfaces--"
-` + remoteInterfacesScript
-
-func collectWorkerFacts(ctx context.Context, rm remote) (*workerFacts, error) {
-	out, err := rm.run(ctx, workerFactsScript)
-	if err != nil {
-		return nil, err
-	}
-	f := &workerFacts{}
-	head, ifaces, _ := strings.Cut(out, "--interfaces--")
-	sc := bufio.NewScanner(strings.NewReader(head))
-	for sc.Scan() {
-		k, v, ok := strings.Cut(sc.Text(), "=")
-		if !ok {
-			continue
-		}
-		v = strings.TrimSpace(v)
-		switch k {
-		case "hostname":
-			f.Hostname = v
-		case "gpu":
-			f.GPU = v
-		case "driver":
-			f.Driver = v
-		case "cuda":
-			f.CUDA = v
-		case "memtotal":
-			n, _ := strconv.ParseUint(v, 10, 64)
-			f.MemTotal = n << 10
-		case "memavail":
-			n, _ := strconv.ParseUint(v, 10, 64)
-			f.MemAvail = n << 10
-		case "diskfree":
-			n, _ := strconv.ParseUint(v, 10, 64)
-			f.DiskFree = n << 10
-		case "docker":
-			f.Docker = v
-		case "nvruntime":
-			f.NVRuntime = v != "" && v != "0"
-		case "infiniband":
-			f.Infiniband = v == "yes"
-		case "worker":
-			f.Worker = v
-		}
-	}
-	f.Interfaces = parseRemoteInterfaces(ifaces)
-	return f, nil
 }
 
 func runAdd(cmd *cobra.Command, target string, o addOptions) error {
@@ -340,37 +238,39 @@ func runAdd(cmd *cobra.Command, target string, o addOptions) error {
 		name = facts.Hostname
 	}
 
-	localName, _, localCUDA := localGPU(ctx)
-	switch {
-	case facts.GPU == "":
-		return fmt.Errorf("%s: no NVIDIA GPU found (nvidia-smi does not answer); nothing was changed", name)
-	case localName != "" && facts.GPU != localName:
-		return fmt.Errorf("%s has %s, this machine has %s; both machines need the same GPU. Nothing was changed", name, facts.GPU, localName)
-	case localCUDA != "" && facts.CUDA != "" && majorOf(facts.CUDA) != majorOf(localCUDA):
-		return fmt.Errorf("%s supports CUDA %s, this machine CUDA %s; update the NVIDIA driver on the older one. Nothing was changed", name, facts.CUDA, localCUDA)
+	local := localFacts(ctx)
+	if local.CUDA != "" && facts.CUDA != "" && majorOf(facts.CUDA) != majorOf(local.CUDA) {
+		return fmt.Errorf("%s supports CUDA %s, this machine CUDA %s; update the NVIDIA driver on the older one. Nothing was changed", name, facts.CUDA, local.CUDA)
 	}
-	step("%s: %s, driver %s, CUDA %s, %s memory (%s free)", name, facts.GPU, facts.Driver, facts.CUDA, humanBytes(facts.MemTotal), humanBytes(facts.MemAvail))
+	step("%s", describeWorker(name, facts))
+	if facts.Backend == "" {
+		fmt.Printf("  WARNING: %s has no GPU that llama.cpp can use; its share of a model is computed on its CPU.\n", name)
+	}
 
 	link, ok := findLink(localLinkInterfaces(), facts.Interfaces, o.addr, o.allowLAN)
 	if !ok {
 		if o.addr != "" {
-			return fmt.Errorf("address %s is not on a direct cable to this machine (no RDMA port on the same subnet on both ends). Use --allow-lan only if you accept an unauthenticated RPC port on your network. Nothing was changed", o.addr)
+			return fmt.Errorf("address %s is not on a direct cable to this machine (no Thunderbolt or RDMA port on the same subnet on both ends). Use --allow-lan only if you accept an unauthenticated RPC port on your network. Nothing was changed", o.addr)
 		}
-		return errors.New("no direct cable between the machines: no RDMA port on this machine shares a subnet with one on the worker. Connect the QSFP ports, give both ends an address (e.g. 10.100.48.1 and .2) and run 'ollama cluster add' again. Nothing was changed")
+		return errors.New("no direct cable between the machines: no Thunderbolt or QSFP/RDMA port on this machine shares a subnet with one on the worker. Connect the cable, give both ends an address on one subnet (e.g. 10.100.48.1 and .2) and run 'ollama cluster add' again, or pass --allow-lan for a worker on the local network. Nothing was changed")
 	}
 	if err := ping(ctx, link.Remote.Addr.String()); err != nil {
-		return fmt.Errorf("%s does not answer ping on the cable address %s; check the cable. Nothing was changed", name, link.Remote.Addr)
+		return fmt.Errorf("%s does not answer ping on the address %s; check the cable or network. Nothing was changed", name, link.Remote.Addr)
 	}
-	kind := "RDMA " + link.Local.RDMADev + " <-> " + link.Remote.RDMADev
-	if link.Local.RDMADev == "" || link.Remote.RDMADev == "" {
-		kind = "local network, no RDMA (--allow-lan)"
+	step("Link: %s (%s) <-> %s (%s), %s", link.Local.Addr, link.Local.Name, link.Remote.Addr, link.Remote.Name, link.Describe())
+	if advice := linkAdvice(link); advice != "" {
+		fmt.Printf("  Note: %s.\n", advice)
 	}
-	step("Cable: %s (%s) <-> %s (%s), %s", link.Local.Addr, link.Local.Name, link.Remote.Addr, link.Remote.Name, kind)
 
 	mode := o.mode
+	if facts.OS == "darwin" {
+		// macOS has no Docker GPU passthrough: Metal works only natively
+		if mode == "docker" {
+			return fmt.Errorf("%s runs macOS, where the worker runs natively (Docker has no Metal); drop --mode docker. Nothing was changed", name)
+		}
+		mode = "native"
+	}
 	if mode == "" {
-		// --gpus works through the NVIDIA container toolkit hook, which does
-		// not always register a separate runtime, so Docker itself decides
 		mode = "native"
 		if facts.Docker != "" && m.container != nil {
 			mode = "docker"
@@ -388,6 +288,8 @@ func runAdd(cmd *cobra.Command, target string, o addOptions) error {
 		RPCPort:    o.rpcPort,
 		StatusPort: o.statusPort,
 		Mode:       mode,
+		OS:         facts.OS,
+		Arch:       facts.Arch,
 		Cache:      o.cache,
 		MaxSlots:   o.maxSlots,
 		SlotIdle:   int(o.slotIdle / time.Second),
@@ -407,7 +309,7 @@ func runAdd(cmd *cobra.Command, target string, o addOptions) error {
 			return err
 		}
 	case "native":
-		if err := installNativeWorker(ctx, rm, m, image, w, o.cache); err != nil {
+		if err := installNativeWorker(ctx, rm, m, image, w, o.cache, o.pkg, facts); err != nil {
 			return err
 		}
 	default:
@@ -429,6 +331,9 @@ func runAdd(cmd *cobra.Command, target string, o addOptions) error {
 
 	// 4. Firewall: the RPC port only for this machine.
 	ensureFirewall(ctx, rm, w)
+	if runtime.GOOS == "darwin" {
+		headAppFirewall(ctx)
+	}
 
 	// 5. This Ollama.
 	if m.container != nil {
@@ -520,7 +425,7 @@ func waitWorker(ctx context.Context, w cluster.Worker, timeout time.Duration) (c
 			last.Problem = st.LastError
 		}
 		if time.Now().After(deadline) {
-			return last, fmt.Errorf("the worker did not start within %s: %s (see 'docker logs %s' on the worker)", timeout, last.Problem, workerContainer)
+			return last, fmt.Errorf("the worker did not start within %s: %s (see '%s' on the worker)", timeout, last.Problem, workerLogHint(w))
 		}
 		select {
 		case <-ctx.Done():
@@ -548,7 +453,7 @@ func workerArgs(w cluster.Worker, cache bool) []string {
 
 // installDockerWorker runs the worker from the same image as the main Ollama,
 // which guarantees both sides come from one llama.cpp build.
-func installDockerWorker(ctx context.Context, rm remote, m *mainOllama, w cluster.Worker, image string, facts *workerFacts, cache bool) error {
+func installDockerWorker(ctx context.Context, rm remote, m *mainOllama, w cluster.Worker, image string, facts *hostFacts, cache bool) error {
 	localID, err := imageID(ctx, image)
 	if err != nil {
 		return err
@@ -584,9 +489,10 @@ func installDockerWorker(ctx context.Context, rm remote, m *mainOllama, w cluste
 		return nil
 	}
 
-	run := []string{"docker", "run", "-d", "--name", workerContainer, "--restart", "unless-stopped",
-		"--gpus", "all", "--network", "host", "--ulimit", "memlock=-1:-1",
-		"--label", "ollama.cluster.args=" + want, "--entrypoint", "/usr/bin/ollama"}
+	run := []string{"docker", "run", "-d", "--name", workerContainer, "--restart", "unless-stopped"}
+	run = append(run, dockerGPUFlags(facts.Backend)...)
+	run = append(run, "--network", "host", "--ulimit", "memlock=-1:-1",
+		"--label", "ollama.cluster.args="+want, "--entrypoint", "/usr/bin/ollama")
 	if facts.Infiniband {
 		run = append(run, "--device", "/dev/infiniband")
 	}
@@ -598,166 +504,12 @@ func installDockerWorker(ctx context.Context, rm remote, m *mainOllama, w cluste
 		quoted[i] = shellQuote(a)
 	}
 	// a native worker from an earlier 'add --mode native' holds the ports
-	script := fmt.Sprintf("%s\ndocker rm -f %s >/dev/null 2>&1; %s", stopNativeWorker, workerContainer, strings.Join(quoted, " "))
+	script := fmt.Sprintf("%s\ndocker rm -f %s >/dev/null 2>&1; %s", stopNativeWorkerScript("linux"), workerContainer, strings.Join(quoted, " "))
 	step("Starting the worker on %s (listens only on %s)", w.Label(), w.Addr)
 	if _, err := rm.run(ctx, script); err != nil {
 		return fmt.Errorf("starting the worker container: %w", err)
 	}
 	return nil
-}
-
-// installNativeWorker copies the Ollama binary and its libraries to the
-// worker and runs `ollama cluster worker` as a systemd user service.
-func installNativeWorker(ctx context.Context, rm remote, m *mainOllama, image string, w cluster.Worker, cache bool) error {
-	dir := "$HOME/.ollama-cluster/worker"
-	step("Copying Ollama with its llama.cpp libraries to %s:%s", w.Label(), "~/.ollama-cluster/worker")
-
-	var src *exec.Cmd
-	if m.container != nil {
-		// from the cluster image, not the running container: during 'add' the
-		// container may still run an image without the worker
-		src = exec.CommandContext(ctx, "docker", "run", "--rm", "--entrypoint", "tar", image, "c", "-C", "/", "usr/bin/ollama", "usr/lib/ollama")
-	} else {
-		exe, err := os.Executable()
-		if err != nil {
-			return err
-		}
-		root := strings.TrimSuffix(exe, "/bin/ollama")
-		if root == exe {
-			return fmt.Errorf("cannot find the install root of %s (expected <root>/bin/ollama)", exe)
-		}
-		src = exec.CommandContext(ctx, "tar", "c", "-C", root, "bin/ollama", "lib/ollama")
-	}
-	if err := rm.pipeTo(ctx, src, "rm -rf "+dir+".new && mkdir -p "+dir+".new && tar x -C "+dir+".new && rm -rf "+dir+" && mv "+dir+".new "+dir); err != nil {
-		return err
-	}
-
-	bin := dir + "/usr/bin/ollama"
-	if m.container == nil {
-		bin = dir + "/bin/ollama"
-	}
-	args := workerArgs(w, cache)
-	unit := fmt.Sprintf(`[Unit]
-Description=Ollama cluster worker
-After=network-online.target
-
-[Service]
-ExecStart=%s %s
-Restart=always
-RestartSec=3
-LimitMEMLOCK=infinity
-
-[Install]
-WantedBy=default.target
-`, strings.ReplaceAll(bin, "$HOME", "%h"), strings.Join(args, " "))
-
-	script := fmt.Sprintf(`docker rm -f `+workerContainer+` >/dev/null 2>&1
-set -e
-mkdir -p "$HOME/.config/systemd/user"
-cat > "$HOME/.config/systemd/user/ollama-cluster-worker.service" <<'UNIT'
-%sUNIT
-systemctl --user daemon-reload
-systemctl --user enable ollama-cluster-worker.service >/dev/null 2>&1
-systemctl --user restart ollama-cluster-worker.service
-loginctl show-user "$(id -un)" -p Linger 2>/dev/null
-`, unit)
-	out, err := rm.run(ctx, script)
-	if err != nil {
-		return fmt.Errorf("starting the worker service: %w", err)
-	}
-	if !strings.Contains(out, "Linger=yes") {
-		fmt.Printf("  The worker runs as a user service. To start it at boot without logging in, run once on %s:\n    sudo loginctl enable-linger %s\n", w.Label(), rm.user())
-		if interactive() && confirm("  Run it now (asks for the sudo password on the worker)?", true) {
-			_ = rm.runTTY(ctx, "sudo loginctl enable-linger $(id -un)")
-		}
-	}
-	return nil
-}
-
-// stopNativeWorker stops and removes the systemd user service of a native
-// worker; it does nothing when there is none.
-const stopNativeWorker = `if [ -f "$HOME/.config/systemd/user/ollama-cluster-worker.service" ]; then
-  systemctl --user disable --now ollama-cluster-worker.service >/dev/null 2>&1
-  rm -f "$HOME/.config/systemd/user/ollama-cluster-worker.service"
-  systemctl --user daemon-reload
-  rm -rf "$HOME/.ollama-cluster/worker"
-fi`
-
-// firewallRule admits only this machine to the worker ports: the RPC ports
-// of all slots, the ports the first of the two RPC servers of a model split
-// by tensors listens on for the second one (on all interfaces), and the
-// status port.
-func firewallRule(w cluster.Worker) string {
-	var ports []string
-	for _, p := range w.SlotPorts() {
-		ports = append(ports, strconv.Itoa(p))
-	}
-	for _, p := range w.SlotPorts() {
-		ports = append(ports, strconv.Itoa(p+cluster.TensorPortOffset))
-	}
-	ports = append(ports, strconv.Itoa(w.StatusPortNumber()))
-	return fmt.Sprintf("INPUT ! -i lo -p tcp -m multiport --dports %s ! -s %s -j DROP", strings.Join(ports, ","), shellQuote(w.LocalAddr))
-}
-
-// legacyFirewallRule is the rule of workers with one RPC server, which left
-// the tensor parallelism port open.
-func legacyFirewallRule(w cluster.Worker) string {
-	return fmt.Sprintf("INPUT ! -i lo -p tcp -m multiport --dports %d,%d ! -s %s -j DROP", w.RPCPort, w.StatusPort, shellQuote(w.LocalAddr))
-}
-
-// firewallState reports "present", "absent" or "unknown" (sudo needs a
-// password) for the firewall rule of the worker.
-func firewallState(ctx context.Context, rm remote, w cluster.Worker) string {
-	return ruleState(ctx, rm, firewallRule(w))
-}
-
-func ruleState(ctx context.Context, rm remote, rule string) string {
-	out, _ := rm.run(ctx, fmt.Sprintf("sudo -n iptables -C %s 2>&1; echo rc=$?", rule))
-	switch {
-	case strings.Contains(out, "rc=0"):
-		return "present"
-	case strings.Contains(out, "password") || strings.Contains(out, "sudo:"):
-		return "unknown"
-	default:
-		return "absent"
-	}
-}
-
-func ensureFirewall(ctx context.Context, rm remote, w cluster.Worker) {
-	if w.LocalAddr == "" {
-		return
-	}
-	switch firewallState(ctx, rm, w) {
-	case "present":
-		step("Firewall on %s already admits only %s to the worker ports", w.Label(), w.LocalAddr)
-		return
-	case "absent":
-		if _, err := rm.run(ctx, "sudo -n iptables -I "+firewallRule(w)); err == nil {
-			step("Firewall on %s: worker ports open only to %s", w.Label(), w.LocalAddr)
-			dropLegacyFirewall(ctx, rm, w)
-			return
-		}
-	}
-
-	cmdline := "sudo iptables -I " + firewallRule(w)
-	if interactive() {
-		fmt.Printf("  The RPC server has no authentication. A firewall rule on %s will admit only %s.\n  This needs sudo on %s once (the rule does not survive a reboot; 'ollama cluster doctor' checks it).\n", w.Label(), w.LocalAddr, w.Label())
-		if confirm("  Add the rule now?", true) {
-			if err := rm.runTTY(ctx, cmdline); err == nil {
-				step("Firewall on %s: worker ports open only to %s", w.Label(), w.LocalAddr)
-				return
-			}
-		}
-	}
-	fmt.Printf("  WARNING: no firewall rule on %s. The worker listens only on the cable address %s; to also block other hosts run there:\n    %s\n", w.Label(), w.Addr, cmdline)
-}
-
-// dropLegacyFirewall removes the rule of a worker with one RPC server once
-// the current rule covers its ports.
-func dropLegacyFirewall(ctx context.Context, rm remote, w cluster.Worker) {
-	if legacy := legacyFirewallRule(w); legacy != firewallRule(w) {
-		_, _ = rm.run(ctx, "sudo -n iptables -D "+legacy+" 2>/dev/null; true")
-	}
 }
 
 // updateMainContainer recreates the main container with what the cluster
@@ -880,11 +632,117 @@ func ensureNativeContext(ctx context.Context, o addOptions) {
 	if v := os.Getenv("OLLAMA_CONTEXT_LENGTH"); v != "" || o.contextLength == 0 {
 		return
 	}
+	if runtime.GOOS == "darwin" {
+		// launchd services take their environment from the plist or from
+		// launchctl setenv; neither is readable without guessing the label
+		fmt.Printf("  Set a context limit for the Ollama server, otherwise large models take their full trained context:\n"+
+			"    in the EnvironmentVariables of the LaunchAgent/LaunchDaemon plist that starts 'ollama serve': OLLAMA_CONTEXT_LENGTH = %d\n"+
+			"    or, for the Ollama app started by launchd: launchctl setenv OLLAMA_CONTEXT_LENGTH %d, then restart Ollama\n", o.contextLength, o.contextLength)
+		return
+	}
 	out, err := exec.CommandContext(ctx, "systemctl", "show", "ollama", "-p", "Environment").Output()
 	if err == nil && strings.Contains(string(out), "OLLAMA_CONTEXT_LENGTH=") {
 		return
 	}
 	fmt.Printf("  Set a context limit for the Ollama service, otherwise large models take their full trained context:\n    sudo systemctl edit ollama   # [Service] Environment=\"OLLAMA_CONTEXT_LENGTH=%d\"\n", o.contextLength)
+}
+
+// headAppFirewall reports whether the macOS Application Firewall lets this
+// machine's ggml-rpc-server accept connections. Only tensor parallelism has
+// the worker connect back here, so it is a note with the fix, not a sudo.
+func headAppFirewall(ctx context.Context) {
+	bin, err := llm.FindLlamaCppBinary("ggml-rpc-server")
+	if err != nil {
+		return
+	}
+	if appFirewallState(ctx, nil, "darwin", []string{bin}) != appFwBlocked {
+		return
+	}
+	fmt.Printf("  Note: the Application Firewall here would hold connections to %s. Only tensor parallelism needs them (the worker\n  connects back); a Developer ID signed build needs no exception. Otherwise run:\n    %s\n", bin, appFirewallCommand([]string{bin}))
+}
+
+// accelLine describes this machine's accelerator for 'init', false when only
+// the CPU computes.
+func accelLine(f *hostFacts) (string, bool) {
+	if f.Backend == "" {
+		return "", false
+	}
+	parts := []string{f.Backend}
+	if f.GPU != "" {
+		parts = append(parts, f.GPU)
+	}
+	if f.Driver != "" {
+		parts = append(parts, "driver "+f.Driver)
+	}
+	if f.CUDA != "" {
+		parts = append(parts, "CUDA "+f.CUDA)
+	}
+	return strings.Join(parts, ", "), true
+}
+
+// initLink reports the direct cable 'init' can see: RDMA ports first, then
+// Thunderbolt ports with an address (TCP only). Neither is a problem, since a
+// worker on the local network works with --allow-lan.
+func initLink(r *report, ifs []netIf) {
+	var rdma, tb []string
+	var advice string
+	for _, i := range ifs {
+		switch {
+		case i.RDMADev != "":
+			rdma = append(rdma, fmt.Sprintf("%s (%s, RDMA)", i.Addr, i.RDMADev))
+		case i.Port == portThunderbolt || i.Port == portBridge:
+			tb = append(tb, fmt.Sprintf("%s (%s)", i.Addr, i.Name))
+			if advice == "" {
+				advice = linkAdvice(linkPair{Local: i, Remote: i, Kind: linkDirect})
+			}
+		}
+	}
+	switch {
+	case len(rdma) > 0:
+		r.ok("Direct cable", strings.Join(rdma, ", "))
+	case len(tb) > 0:
+		r.ok("Direct cable", "Thunderbolt, TCP (no RDMA): "+strings.Join(tb, ", "))
+		if advice != "" {
+			r.explain(advice+".", "")
+		}
+	default:
+		r.warn("Direct cable", "not found",
+			"No Thunderbolt or RDMA port has an IPv4 address; a worker on the local network needs --allow-lan.", "")
+	}
+}
+
+// describeWorker is the line 'add' prints about the worker, e.g.
+// "air: macOS 27.2.1 arm64, Apple M1 (Metal), 8 GB memory (5 GB free)".
+func describeWorker(name string, f *hostFacts) string {
+	system := "Linux " + f.OSVersion
+	if f.OS == "darwin" {
+		system = "macOS " + f.OSVersion
+	}
+	accel := "no GPU (CPU only)"
+	if f.Backend != "" {
+		accel = f.GPU + " (" + f.Backend
+		if f.Driver != "" {
+			accel += ", driver " + f.Driver
+		}
+		if f.CUDA != "" {
+			accel += ", CUDA " + f.CUDA
+		}
+		accel += ")"
+	}
+	return fmt.Sprintf("%s: %s %s, %s, %s memory (%s free)", name, system, f.Arch, accel, humanBytes(f.MemTotal), humanBytes(f.MemAvail))
+}
+
+// dockerGPUFlags gives the worker container its accelerator by backend.
+func dockerGPUFlags(backend string) []string {
+	switch backend {
+	case "CUDA":
+		return []string{"--gpus", "all"}
+	case "ROCm":
+		return []string{"--device", "/dev/kfd", "--device", "/dev/dri", "--group-add", "video", "--group-add", "render"}
+	case "Vulkan":
+		return []string{"--device", "/dev/dri"}
+	}
+	return nil
 }
 
 type splitResult struct {
@@ -1030,28 +888,13 @@ func removeCmd() *cobra.Command {
 					continue
 				}
 				rm := remote{target: w.SSH}
-				script := fmt.Sprintf("docker rm -f %s >/dev/null 2>&1\n%s\ntrue", workerContainer, stopNativeWorker)
+				script := fmt.Sprintf("docker rm -f %s >/dev/null 2>&1\n%s\ntrue", workerContainer, stopNativeWorkerScript(w.System()))
 				if _, err := rm.run(ctx, script); err != nil {
 					fmt.Printf("  WARNING: could not remove the worker on %s: %v\n", w.Label(), err)
 				} else {
 					step("Worker on %s removed", w.Label())
 				}
-				if w.LocalAddr != "" {
-					switch firewallState(ctx, rm, w) {
-					case "present":
-						if _, err := rm.run(ctx, "sudo -n iptables -D "+firewallRule(w)); err == nil {
-							step("Firewall rule on %s removed", w.Label())
-						}
-						dropLegacyFirewall(ctx, rm, w)
-					case "unknown":
-						cmdline := "sudo iptables -D " + firewallRule(w)
-						if interactive() && confirm(fmt.Sprintf("  Remove the firewall rule on %s (sudo password there)?", w.Label()), true) {
-							_ = rm.runTTY(ctx, cmdline+" 2>/dev/null; true")
-						} else {
-							fmt.Printf("  Remove the firewall rule on %s by hand if present:\n    %s\n", w.Label(), cmdline)
-						}
-					}
-				}
+				removeFirewall(ctx, rm, w)
 			}
 
 			if m.status != nil && len(cfg.Workers) > 0 {
@@ -1107,6 +950,7 @@ func removeCmd() *cobra.Command {
 func upgradeCmd() *cobra.Command {
 	var image string
 	var yes bool
+	var pkg string
 	cmd := &cobra.Command{
 		Use:   "upgrade",
 		Short: "Bring Ollama and the workers to one build after an update",
@@ -1174,11 +1018,20 @@ func upgradeCmd() *cobra.Command {
 					step("Worker %s already matches", w.Label())
 					continue
 				default:
+					facts, err := collectWorkerFacts(ctx, rm)
+					if err != nil {
+						return err
+					}
+					// workers added before macOS support carry no OS
+					if w.OS == "" {
+						w.OS, w.Arch = facts.OS, facts.Arch
+						cfg.Workers[i].OS, cfg.Workers[i].Arch = facts.OS, facts.Arch
+					}
 					img := ""
 					if m.container != nil {
 						img = m.container.Config.Image
 					}
-					if err := installNativeWorker(ctx, rm, m, img, w, false); err != nil {
+					if err := installNativeWorker(ctx, rm, m, img, w, false, pkg, facts); err != nil {
 						return err
 					}
 				}
@@ -1203,5 +1056,6 @@ func upgradeCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&image, "image", "", "switch Ollama to this cluster image")
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "do not ask before restarting Ollama")
+	cmd.Flags().StringVar(&pkg, "package", "", "ollama-cluster build for native workers of another OS or architecture, a directory or .tgz with bin/ollama and lib/ollama")
 	return cmd
 }

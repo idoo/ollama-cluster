@@ -1,6 +1,7 @@
 package cluster
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 
@@ -68,6 +69,8 @@ func TestValidateWorkers(t *testing.T) {
 		func(w *Worker) { w.Image = "img;rm -rf /" },
 		func(w *Worker) { w.RPCPort = 70000 },
 		func(w *Worker) { w.Mode = "ssh" },
+		func(w *Worker) { w.OS = "windows" },
+		func(w *Worker) { w.Arch = "x86_64" },
 	}
 	for i, f := range bad {
 		w := good
@@ -79,6 +82,41 @@ func TestValidateWorkers(t *testing.T) {
 	for _, p := range []string{"models", "/mnt/../etc", "/mnt/x/", "/etc/ollama", "/", "/home", "/mnt/a:b", "/var/run/docker.sock"} {
 		if err := (&Config{Locations: []Location{{Path: p}}}).Validate(); err == nil {
 			t.Fatalf("location %q must be rejected", p)
+		}
+	}
+}
+
+func TestValidateSystemDirs(t *testing.T) {
+	cases := []struct {
+		goos, path string
+		system     bool
+	}{
+		{"linux", "/etc/ollama", true},
+		{"linux", "/var/lib", true},
+		{"linux", "/var/lib/ollama", false},
+		{"linux", "/mnt/dgx-data/models", false},
+		{"linux", "/home/jarek/models", false},
+		{"darwin", "/Library/Ollama", true},
+		{"darwin", "/System/Volumes/Data", true},
+		{"darwin", "/private/var/db", true},
+		{"darwin", "/opt/homebrew/models", true},
+		{"darwin", "/Users", true},
+		{"darwin", "/Volumes", true},
+		{"darwin", "/Users/a/Library/Caches", true},
+		{"darwin", "/Users/a/models", false},
+		{"darwin", "/Volumes/External/models", false},
+	}
+	for _, c := range cases {
+		if got := isSystemDir(c.path, c.goos, "/Users/a"); got != c.system {
+			t.Errorf("%s %s: system %v, want %v", c.goos, c.path, got, c.system)
+		}
+	}
+	// /etc and /var are symlinks into /private on a Mac
+	if runtime.GOOS == "darwin" {
+		for _, p := range []string{"/etc/ollama", "/var/models"} {
+			if !isSystemDir(p, "darwin", "/Users/a") {
+				t.Errorf("%s must be refused on macOS", p)
+			}
 		}
 	}
 }

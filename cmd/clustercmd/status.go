@@ -202,7 +202,11 @@ func runDoctor(cmd *cobra.Command, fix bool) error {
 		}
 	}
 
-	if m.container != nil {
+	if m.container == nil && len(st.Config.Workers) > 0 {
+		// A native Ollama logs wherever its service manager sends it; there
+		// is no single log to count fallbacks in.
+		r.info("Fallbacks", "not counted (this Ollama runs without a container; its log shows 'cluster worker unavailable at model start')")
+	} else if m.container != nil {
 		logs := containerLogs(ctx, m.container.name(), "24h")
 		// "skipped" is logged when the worker becomes unusable (also for a few
 		// seconds during an upgrade, with no model loading); only "unavailable
@@ -270,25 +274,48 @@ func doctorContainer(ctx context.Context, r *report, m *mainOllama) {
 
 func doctorWorker(ctx context.Context, r *report, m *mainOllama, c cluster.WorkerCheck) {
 	w := c.Worker
+	osName := w.System()
 	name := "Worker"
-	if !c.Usable {
+	switch {
+	case !c.Usable:
 		r.problem(name, w.Label(), c.Problem, c.Fix)
-	} else {
+	case strings.Contains(c.Problem, "Local Network"):
+		// Usable through another path, but this machine may not open
+		// connections to the LAN; the text comes from cluster/status.go.
+		r.problem("Local Network", w.Label(), c.Problem, c.Fix)
+	default:
 		r.ok(name, fmt.Sprintf("%s %s, Ollama %s, %s", w.Label(), w.Endpoint(), c.Status.Version, busyState(c)))
 	}
+	rdmaFix := "check /dev/infiniband and memlock on both machines; docker logs of the worker show the RDMA lines"
+	if osName == "darwin" {
+		rdmaFix = "RDMA needs macOS 26.2 or later and Thunderbolt 5 on both Macs, 'rdma_ctl enable' once in Recovery, 'ibv_devinfo -d rdma_enX' showing PORT_ACTIVE, and the address on the Thunderbolt port enX, not on bridge0"
+	}
 	if c.Status != nil {
+		// a link without RDMA ports here (Wi-Fi, Ethernet, Thunderbolt
+		// without RDMA) can only run TCP: say so instead of warning
+		tcpOnly := !localAddrHasRDMA(w.LocalAddr)
 		switch {
 		case strings.HasPrefix(c.Status.Link, "RDMA"):
 			r.ok("Transport", c.Status.Link+", last connection")
+		case tcpOnly && (c.Status.Link != "" || c.Status.Transport != ""):
+			r.info("Transport", "TCP (this link has no RDMA port here)")
 		case c.Status.Link != "":
-			r.warn("Transport", c.Status.Link+", last connection", "The worker offers RDMA, but the last connection stayed on TCP: model loading and generation are slower.", "check /dev/infiniband and memlock on both machines; docker logs of the worker show the RDMA lines")
+			r.warn("Transport", c.Status.Link+", last connection", "The worker offers RDMA, but the last connection stayed on TCP: model loading and generation are slower.", rdmaFix)
 		case strings.Contains(strings.ToUpper(c.Status.Transport), "RDMA"):
 			r.ok("Transport", c.Status.TransportLabel())
 		case c.Status.Transport != "":
-			r.warn("Transport", c.Status.Transport, "The link runs without RDMA, model loading and generation are slower.", "check /dev/infiniband and memlock on the worker; ollama cluster upgrade")
+			fix := "check /dev/infiniband and memlock on the worker; ollama cluster upgrade"
+			if osName == "darwin" {
+				fix = rdmaFix
+			}
+			r.warn("Transport", c.Status.Transport, "The link runs without RDMA, model loading and generation are slower.", fix)
 		}
 		if c.Status.Restarts > 0 {
-			r.warn("RPC restarts", strconv.Itoa(c.Status.Restarts), "The RPC server on the worker exited and was started again. Last error: "+c.Status.LastError, "ollama cluster status")
+			why := "The RPC server on the worker exited and was started again."
+			if c.Status.LastError != "" {
+				why += " Last error: " + c.Status.LastError
+			}
+			r.warn("RPC restarts", strconv.Itoa(c.Status.Restarts), why, "ollama cluster status")
 		}
 	}
 
@@ -296,45 +323,94 @@ func doctorWorker(ctx context.Context, r *report, m *mainOllama, c cluster.Worke
 		return
 	}
 	rm := remote{target: w.SSH}
-	out, err := rm.run(ctx, fmt.Sprintf(`docker inspect %s --format 'container={{.State.Status}} restarts={{.RestartCount}}' 2>/dev/null
-echo "gpu_apps=$(nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>/dev/null | grep -v -e ggml-rpc -e rpc-server | tr '\n' ';')"
-echo "containers=$(docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null | grep -i -e llama -e vllm -e sglang -e ollama | grep -v %s | tr '\n' ';')"
-`, workerContainer, workerContainer))
+	out, err := rm.run(ctx, doctorWorkerScript(osName))
 	if err != nil {
 		r.problem("SSH", w.SSH, "Cannot reach the worker over SSH: "+err.Error(), "ssh "+w.SSH)
 		return
 	}
+	home := ""
 	for _, line := range strings.Split(out, "\n") {
-		switch {
-		case strings.HasPrefix(line, "container="):
-			f := strings.Fields(line)
-			if len(f) == 2 && !strings.HasSuffix(f[1], "=0") {
-				r.warn("Worker restarts", strings.TrimPrefix(f[1], "restarts="), "Docker restarted the worker container.", "ssh "+w.SSH+" docker logs "+workerContainer)
+		key, v, _ := strings.Cut(line, "=")
+		v = strings.Trim(v, "; ")
+		switch key {
+		case "home":
+			home = v
+		case "restarts":
+			if v != "" && v != "0" {
+				r.warn("Worker restarts", v, "The worker service was restarted.", "ssh "+w.SSH+" "+workerLogHint(w))
 			}
-		case strings.HasPrefix(line, "gpu_apps="):
-			if v := strings.Trim(strings.TrimPrefix(line, "gpu_apps="), ";"); v != "" {
+		case "last_exit":
+			if v != "" && v != "0" && v != "(never exited)" {
+				r.warn("Worker exit", "last exit code "+v, "The worker LaunchAgent exited and launchd started it again.", "ssh "+w.SSH+" "+workerLogHint(w))
+			}
+		case "gpu_apps":
+			if v != "" {
 				r.warn("Other GPU use", v, "Other processes use the GPU of the worker, it has less memory for Ollama.", "")
 			}
-		case strings.HasPrefix(line, "containers="):
-			if v := strings.Trim(strings.TrimPrefix(line, "containers="), ";"); v != "" {
+		case "containers":
+			if v != "" {
 				r.warn("Other servers", v, "Other model servers run on the worker and compete for its memory.", "")
 			}
 		}
 	}
+	if osName == "darwin" && home != "" {
+		bins := []string{home + "/.ollama-cluster/worker/bin/ollama", home + "/.ollama-cluster/worker/lib/ollama/ggml-rpc-server"}
+		switch appFirewallState(ctx, &rm, "darwin", bins) {
+		case appFwOff:
+			r.ok("App firewall", "off")
+		case appFwAllowed:
+			r.ok("App firewall", "admits the worker")
+		case appFwBlocked:
+			r.problem("App firewall", "worker not allowed", "The macOS Application Firewall holds incoming connections until someone clicks Allow on the worker's screen, so the head hangs.", "ssh -t "+w.SSH+" '"+appFirewallCommand(bins)+"'")
+		default:
+			r.info("App firewall", "not checked")
+		}
+	}
 	if w.LocalAddr != "" {
 		switch firewallState(ctx, rm, w) {
-		case "present":
+		case fwPresent:
 			r.ok("Firewall", "worker ports only for "+w.LocalAddr)
-		case "absent":
-			if ruleState(ctx, rm, legacyFirewallRule(w)) == "present" {
-				r.warn("Firewall", "outdated rule", "The firewall rule on the worker leaves the ports of the extra RPC servers and of tensor parallelism open.", "ssh -t "+w.SSH+" 'sudo iptables -I "+firewallRule(w)+" && sudo iptables -D "+legacyFirewallRule(w)+"'")
-				break
+		case fwOutdated:
+			fix := "ssh -t " + w.SSH + " " + firewallFixCommand(w)
+			if osName == "linux" {
+				fix = "ssh -t " + w.SSH + " 'sudo iptables -I " + firewallRule(w) + " && sudo iptables -D " + legacyFirewallRule(w) + "'"
 			}
-			r.warn("Firewall", "no rule", fmt.Sprintf("The worker listens only on the cable address %s, but any host on that link can use it (no authentication).", w.Addr), "ssh -t "+w.SSH+" sudo iptables -I "+firewallRule(w))
+			r.warn("Firewall", "outdated rule", "The firewall rule on the worker leaves the ports of the extra RPC servers and of tensor parallelism open.", fix)
+		case fwAbsent:
+			r.warn("Firewall", "no rule", fmt.Sprintf("The worker listens only on the cable address %s, but any host on that link can use it (no authentication).", w.Addr), "ssh -t "+w.SSH+" "+firewallFixCommand(w))
+		case fwUnsupported:
+			r.warn("Firewall", "no firewall tool", "The worker has no iptables, nft or pf, so nothing limits its ports to this machine.", "install nftables or iptables on the worker, then: ollama cluster doctor")
 		default:
 			r.info("Firewall", "not checked (sudo on the worker asks for a password)")
 		}
 	}
+}
+
+// doctorWorkerScript prints key=value lines about the worker service and
+// other programs that compete for the worker's GPU memory.
+func doctorWorkerScript(osName string) string {
+	if osName == "darwin" {
+		// Apple GPUs have no per-process list; other model servers stand in.
+		return `echo "home=$HOME"
+p=$(launchctl print gui/$(id -u)/` + launchdLabel + ` 2>/dev/null)
+echo "restarts=$(echo "$p" | awk '$1=="runs"{print $3-1}')"
+echo "last_exit=$(echo "$p" | awk -F' = ' '/last exit code/{print $2; exit}')"
+echo "gpu_apps=$(ps -Ao pid,comm | grep -v -e '/.ollama-cluster/worker/' -e grep | grep -i -e ollama -e llama-server -e mlx -e '[/ ]lms$' | awk '{print $1, $NF}' | tr '\n' ';')"
+`
+	}
+	return fmt.Sprintf(`echo "home=$HOME"
+r=$(docker inspect %s --format '{{.RestartCount}}' 2>/dev/null)
+[ -z "$r" ] && r=$(systemctl --user show ollama-cluster-worker -p NRestarts --value 2>/dev/null)
+echo "restarts=$r"
+if command -v nvidia-smi >/dev/null 2>&1; then
+  echo "gpu_apps=$(nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>/dev/null | grep -v -e ggml-rpc -e rpc-server | tr '\n' ';')"
+elif command -v amd-smi >/dev/null 2>&1; then
+  echo "gpu_apps=$(amd-smi process 2>/dev/null | grep -i 'name:' | grep -v -e ggml-rpc -e rpc-server | awk '{print $2}' | sort -u | tr '\n' ';')"
+elif command -v rocm-smi >/dev/null 2>&1; then
+  echo "gpu_apps=$(rocm-smi --showpids 2>/dev/null | awk '$1 ~ /^[0-9]+$/ {print $1, $2}' | grep -v -e ggml-rpc -e rpc-server | tr '\n' ';')"
+fi
+echo "containers=$(docker ps --format '{{.Names}} {{.Image}}' 2>/dev/null | grep -i -e llama -e vllm -e sglang -e ollama | grep -v %s | tr '\n' ';')"
+`, workerContainer, workerContainer)
 }
 
 // times formats a count of occurrences: "1 time", "3 times".
