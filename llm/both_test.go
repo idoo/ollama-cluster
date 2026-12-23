@@ -255,7 +255,7 @@ func scheduleTails(t *testing.T, here, worker sideSpeeds, c, waiting int) (taken
 	b.parallel = 16
 	for i, s := range [2]sideSpeeds{here, worker} {
 		b.speedAlone[i], b.speedLoaded[i] = s.alone, s.loaded
-		b.hasAlone[i], b.hasLoaded[i] = true, true
+		b.hasAlone[i], b.hasLoaded[i] = s.alone > 0, s.loaded > 0
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -268,35 +268,38 @@ func scheduleTails(t *testing.T, here, worker sideSpeeds, c, waiting int) (taken
 }
 
 // With the worker full this Mac takes the tail exactly while
-// 1/est_here(c+1) < (p/16 + 1.5)/35, p the requests ahead of the tail.
+// 1/loaded_here < (p/16 + 1.5)/loaded_worker, p the requests ahead of the
+// tail; this Mac runs one stream, so the worker (full, 35) is the better
+// side against est_here(2) = 27.9.
 func TestBothQueueTailRule(t *testing.T) {
-	// c = 1, p = 0: 1/27.9 = 0.0358 < 1.5/35 = 0.0429: taken
-	if taken, _ := scheduleTails(t, thisMac, workerMac, 1, 1); taken != 1 {
-		t.Errorf("c = 1, p = 0: taken %d, want 1", taken)
+	// 1/12 = 0.0833 against (22/16 + 1.5)/35 = 0.0821: not taken
+	if taken, _ := scheduleTails(t, thisMac, workerMac, 1, 23); taken != 0 {
+		t.Errorf("p = 22: taken %d, want 0", taken)
 	}
-	// c = 3, p = 0: 1/21.0 = 0.0476 > 0.0429: not taken
-	if taken, _ := scheduleTails(t, thisMac, workerMac, 3, 1); taken != 0 {
-		t.Errorf("c = 3, p = 0: taken %d, want 0", taken)
+	// (23/16 + 1.5)/35 = 0.0839 > 0.0833: taken; then p = 22: not
+	if taken, left := scheduleTails(t, thisMac, workerMac, 1, 24); taken != 1 || left != 23 {
+		t.Errorf("p = 23: taken %d, left %d; want 1 and 23", taken, left)
 	}
-	// c = 3, p = 4: (4/16 + 1.5)/35 = 0.05 > 0.0476: taken; then c = 4, p = 3:
-	// 1/19.2 = 0.052 against (3/16 + 1.5)/35 = 0.0482: not taken
-	if taken, left := scheduleTails(t, thisMac, workerMac, 3, 5); taken != 1 || left != 4 {
-		t.Errorf("c = 3, p = 4: taken %d, left %d; want 1 and 4", taken, left)
+	// Only alone known, 422 and 167: derived loaded 160 and 63.3, so
+	// 1/63.3 = 0.0158 against (16/16 + 1.5)/160 = 0.0156: not taken
+	if taken, _ := scheduleTails(t, sideSpeeds{167, 0}, sideSpeeds{422, 0}, 1, 17); taken != 0 {
+		t.Errorf("derived, p = 16: taken %d, want 0", taken)
+	}
+	// (17/16 + 1.5)/160 = 0.0160 > 0.0158: taken
+	if taken, left := scheduleTails(t, sideSpeeds{167, 0}, sideSpeeds{422, 0}, 1, 18); taken != 1 || left != 17 {
+		t.Errorf("derived, p = 17: taken %d, left %d; want 1 and 17", taken, left)
 	}
 }
 
 // The run that went wrong with one speed per side: the worker full at 30
 // per stream, this Mac idle at 37 alone, 16 waiting. This Mac's first
-// stream (37) beats the worker's loaded 30, so it takes the head; its
-// second would get est(2) = 27.9 < 30, so from then on it takes only tails
-// that pass rule 3 with loaded 30 on the worker: c = 1..7 at p = 14..8
-// pass ((p/16 + 1.5)/30 from 0.079 down to 0.0667 against 1/est(c+1) from
-// 0.036 up to 0.0629), c = 8 at p = 7 fails (1/15.2 = 0.066 > 0.0646).
-// 8 run here and 8 wait for the worker, not all 16 here.
+// stream (37) beats the worker's loaded 30, so it takes the head; after
+// that a tail needs 1/12 = 0.0833 < (p/16 + 1.5)/30, i.e. p > 16, and with
+// 15 waiting none passes: 1 runs here and 15 wait for the worker.
 func TestBothQueueLoadedWorkerAgainstIdleHere(t *testing.T) {
 	taken, left := scheduleTails(t, thisMac, sideSpeeds{92, 30}, 0, 16)
-	if taken != 8 || left != 8 {
-		t.Errorf("taken here %d, left %d; want 8 and 8", taken, left)
+	if taken != 1 || left != 15 {
+		t.Errorf("taken here %d, left %d; want 1 and 15", taken, left)
 	}
 }
 
@@ -380,7 +383,7 @@ func TestBothQueueDerivedLoadedThirtyTwo(t *testing.T) {
 	if r != 16 || h+r+w != 32 {
 		t.Fatalf("waiting %d, here %d, worker %d", w, h, r)
 	}
-	if w > 0 && h < 16 && 1/b.est(bothLocal, h) < (float64(w-1)/16+1.5)/b.loadedSpeed(bothRemote) {
+	if w > 0 && h < 16 && 1/b.loadedSpeed(bothLocal) < (float64(w-1)/16+1.5)/b.loadedSpeed(bothRemote) {
 		t.Errorf("here %d with %d waiting: the tail rule would take one more", h, w)
 	}
 	if h > 16 {

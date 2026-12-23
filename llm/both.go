@@ -618,9 +618,14 @@ func (b *bothRunner) assign(w *bothWaiter, side int) {
 // free slot, loaded when full; the worker on a tie); with a free slot it
 // takes the head of the queue. Otherwise the other side takes the tail when
 // the tail would finish there sooner than by waiting for the better side:
-// 1/est_other < (p/N + 1.5)/loaded_better, p the requests waiting ahead of
-// it; the 1.5 is the half round the better side needs on average for what
-// it runs now plus the tail's own round. One side up, or only one measured,
+// 1/loaded_other < (p/N + 1.5)/loaded_better, p the requests waiting ahead
+// of it; the 1.5 is the half round the better side needs on average for
+// what it runs now plus the tail's own round. The tail is judged by the
+// other side's speed when full, not by that of one more stream now: the
+// streams added after it slow it down, and a tail must still be worth it
+// after the side has filled up. In real runs tails judged by the speed of
+// the moment finished after the worker had drained the queue. One side up,
+// or only one measured,
 // serves the queue in order.
 //
 // A request pinned to a side, one that failed on the worker without output,
@@ -719,7 +724,7 @@ func (b *bothRunner) schedule() {
 		}
 		if b.inflight[other] < b.parallel {
 			p := float64(len(idx) - 1)
-			if 1/b.est(other, b.inflight[other]) < (p/n+1.5)/b.loadedSpeed(better) {
+			if 1/b.loadedSpeed(other) < (p/n+1.5)/b.loadedSpeed(better) {
 				take(idx[len(idx)-1], other)
 				continue
 			}
