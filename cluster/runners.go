@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -215,7 +216,9 @@ func EnsureBlob(ctx context.Context, w Worker, ref, path string, progress func(d
 	client := runnerClient(w)
 	u := runnerHost + "/v1/blobs/" + ref
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, u, nil)
+	headCtx, cancel := context.WithTimeout(ctx, blobHeadTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(headCtx, http.MethodHead, u, nil)
 	if err != nil {
 		return err
 	}
@@ -261,9 +264,36 @@ func EnsureBlob(ctx context.Context, w Worker, ref, path string, progress func(d
 // putBlob sends the file from offset on. It returns the offset the worker
 // asks for on 409, else -1.
 func putBlob(ctx context.Context, client *http.Client, w Worker, u, ref string, f *os.File, offset, size int64, progress func(done, total int64)) (int64, error) {
+	// A route that silently drops packets leaves the upload waiting until
+	// TCP gives up, which takes many minutes: a watchdog ends it once the
+	// worker took no byte for blobStallTimeout. What arrived stays on the
+	// worker and the next try resumes from there.
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stallAfter := blobStallTimeout
+	var last atomic.Int64
+	last.Store(time.Now().UnixNano())
+	watched := make(chan struct{})
+	defer close(watched)
+	go func() {
+		tick := time.NewTicker(stallAfter / 4)
+		defer tick.Stop()
+		for {
+			select {
+			case <-watched:
+				return
+			case <-tick.C:
+				if time.Since(time.Unix(0, last.Load())) > stallAfter {
+					cancel(errBlobStalled)
+					return
+				}
+			}
+		}
+	}()
+
 	var body io.Reader = http.NoBody
 	if size > offset {
-		body = &progressReader{r: io.NewSectionReader(f, offset, size-offset), done: offset, total: size, progress: progress}
+		body = &progressReader{r: io.NewSectionReader(f, offset, size-offset), done: offset, total: size, progress: progress, last: &last}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, body)
 	if err != nil {
@@ -273,6 +303,9 @@ func putBlob(ctx context.Context, client *http.Client, w Worker, u, ref string, 
 	req.Header.Set(BlobOffsetHeader, strconv.FormatInt(offset, 10))
 	resp, err := client.Do(req)
 	if err != nil {
+		if errors.Is(context.Cause(ctx), errBlobStalled) {
+			err = fmt.Errorf("%w: the worker took no byte for %s", errBlobStalled, stallAfter)
+		}
 		return -1, fmt.Errorf("worker %s: uploading model file %s: %w", w.Label(), ref, err)
 	}
 	defer resp.Body.Close()
@@ -299,16 +332,30 @@ type progressReader struct {
 	r           io.Reader
 	done, total int64
 	progress    func(done, total int64)
+	last        *atomic.Int64 // UnixNano of the last byte read, for the stall watchdog
 }
 
 func (p *progressReader) Read(b []byte) (int, error) {
 	n, err := p.r.Read(b)
 	p.done += int64(n)
-	if n > 0 && p.progress != nil {
-		p.progress(p.done, p.total)
+	if n > 0 {
+		p.last.Store(time.Now().UnixNano())
+		if p.progress != nil {
+			p.progress(p.done, p.total)
+		}
 	}
 	return n, err
 }
+
+// The worker answers these at once; a route that drops packets would
+// otherwise hold the load until TCP gives up. Tests shorten them.
+var (
+	blobHeadTimeout    = 10 * time.Second
+	runnerStartTimeout = 10 * time.Second
+	blobStallTimeout   = 30 * time.Second
+)
+
+var errBlobStalled = errors.New("the upload stalled")
 
 // answerText is the status and the start of the body of an answer, which
 // for a refused runner says which argument or blob.
@@ -327,6 +374,8 @@ func StartRunner(ctx context.Context, w Worker, req RunnerStart) (*RemoteRunner,
 	if err != nil {
 		return nil, err
 	}
+	ctx, cancel := context.WithTimeout(ctx, runnerStartTimeout)
+	defer cancel()
 	info, err := runnerCall(ctx, w, http.MethodPost, "/v1/runners", body, "starting the runner", http.StatusCreated)
 	if err != nil {
 		return nil, err
@@ -466,13 +515,121 @@ func runnerClient(w Worker) *http.Client {
 // up at each new connection (cable first, then the local network), whatever
 // host the URL names.
 func RouteTransport(w Worker) http.RoundTripper {
+	return routeTransport(func(ctx context.Context) (net.Conn, error) {
+		return dialWorker(ctx, w)
+	})
+}
+
+func routeTransport(dial func(ctx context.Context) (net.Conn, error)) *http.Transport {
 	return &http.Transport{
 		Proxy: nil,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialWorker(ctx, w)
+			return dial(ctx)
 		},
 		IdleConnTimeout: 5 * time.Second,
 	}
+}
+
+// RunnerTransport is RouteTransport for the requests to one runner. When
+// the runner ends here (stopped, its lease lost, the worker unreachable),
+// Close cuts every connection it made, so a request waiting on a route that
+// silently drops packets fails at once with the reason instead of when TCP
+// gives up.
+type RunnerTransport struct {
+	base   *http.Transport
+	mu     sync.Mutex
+	conns  map[*runnerConn]struct{}
+	reason error
+}
+
+// NewRunnerTransport returns a RunnerTransport to the worker.
+func NewRunnerTransport(w Worker) *RunnerTransport {
+	t := &RunnerTransport{conns: map[*runnerConn]struct{}{}}
+	t.base = routeTransport(func(ctx context.Context) (net.Conn, error) {
+		c, err := dialWorker(ctx, w)
+		if err != nil {
+			return nil, err
+		}
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if t.reason != nil {
+			c.Close()
+			return nil, t.reason
+		}
+		rc := &runnerConn{Conn: c, t: t}
+		t.conns[rc] = struct{}{}
+		return rc, nil
+	})
+	return t
+}
+
+func (t *RunnerTransport) closedReason() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.reason
+}
+
+func (t *RunnerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if r := t.closedReason(); r != nil {
+		return nil, r
+	}
+	resp, err := t.base.RoundTrip(req)
+	if err != nil {
+		if r := t.closedReason(); r != nil {
+			return nil, r
+		}
+		return nil, err
+	}
+	resp.Body = &runnerBody{ReadCloser: resp.Body, t: t}
+	return resp, nil
+}
+
+// Close cuts all connections, idle and in use, and fails every request
+// from now on with reason (ErrRunnerGone when nil). The first reason stays.
+func (t *RunnerTransport) Close(reason error) {
+	if reason == nil {
+		reason = ErrRunnerGone
+	}
+	t.mu.Lock()
+	if t.reason == nil {
+		t.reason = reason
+	}
+	conns := t.conns
+	t.conns = map[*runnerConn]struct{}{}
+	t.mu.Unlock()
+	for c := range conns {
+		c.Conn.Close()
+	}
+	t.base.CloseIdleConnections()
+}
+
+// runnerConn leaves the set of its transport when it closes.
+type runnerConn struct {
+	net.Conn
+	t *RunnerTransport
+}
+
+func (c *runnerConn) Close() error {
+	c.t.mu.Lock()
+	delete(c.t.conns, c)
+	c.t.mu.Unlock()
+	return c.Conn.Close()
+}
+
+// runnerBody gives a response cut by Close the runner's reason as its error.
+type runnerBody struct {
+	io.ReadCloser
+	t *RunnerTransport
+}
+
+func (b *runnerBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF {
+		if r := b.t.closedReason(); r != nil {
+			return n, r
+		}
+	}
+	return n, err
 }
 
 // routeDial connects to one route; tests replace it.

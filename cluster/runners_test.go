@@ -186,6 +186,13 @@ type blobServer struct {
 	cut     int64
 	puts    []string // Upload-Offset of each PUT
 	conflct int64    // answer the next PUT with 409 and this offset, when >= 0
+	// stall makes the cut upload stop reading until release is closed, as
+	// a route that drops packets does; hangHead leaves HEAD unanswered.
+	// The server notices a closed connection only once the body is read, so
+	// a stalled upload is released by the test.
+	stall    bool
+	release  chan struct{}
+	hangHead bool
 }
 
 func (b *blobServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -193,6 +200,12 @@ func (b *blobServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer b.mu.Unlock()
 	switch r.Method {
 	case http.MethodHead:
+		if b.hangHead {
+			b.mu.Unlock()
+			<-r.Context().Done()
+			b.mu.Lock()
+			return
+		}
 		switch {
 		case len(b.data) == 0:
 			w.WriteHeader(http.StatusNotFound)
@@ -224,6 +237,12 @@ func (b *blobServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			part, _ := io.ReadAll(io.LimitReader(r.Body, b.cut))
 			b.data = append(b.data, part...)
 			b.cut = 0
+			if b.stall {
+				b.mu.Unlock()
+				<-b.release
+				b.mu.Lock()
+				return
+			}
 			conn, _, err := w.(http.Hijacker).Hijack()
 			if err == nil {
 				conn.Close()
@@ -277,6 +296,81 @@ func TestEnsureBlobResumes(t *testing.T) {
 	// complete: nothing more is sent
 	if err := EnsureBlob(ctx, w, path, path, nil); err != nil || len(bs.puts) != 2 {
 		t.Errorf("complete blob: %v, %d PUTs", err, len(bs.puts))
+	}
+}
+
+func TestEnsureBlobHeadTimeout(t *testing.T) {
+	path, _ := writeBlobFile(t, 1024)
+	bs := &blobServer{size: 1024, conflct: -1, hangHead: true}
+	srv := httptest.NewServer(bs)
+	defer srv.Close()
+	fakeRunnerRoutes(t, srv, nil)
+	old := blobHeadTimeout
+	blobHeadTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { blobHeadTimeout = old })
+	begin := time.Now()
+	err := EnsureBlob(context.Background(), testWorker("blob-head-hang"), path, path, nil)
+	if err == nil || time.Since(begin) > time.Second {
+		t.Fatalf("hanging HEAD: %v after %s", err, time.Since(begin))
+	}
+}
+
+func TestEnsureBlobStallResumes(t *testing.T) {
+	path, content := writeBlobFile(t, 3<<20)
+	bs := &blobServer{size: int64(len(content)), cut: 1 << 20, conflct: -1, stall: true, release: make(chan struct{})}
+	srv := httptest.NewServer(bs)
+	defer srv.Close()
+	fakeRunnerRoutes(t, srv, nil)
+	old := blobStallTimeout
+	blobStallTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { blobStallTimeout = old })
+	w := testWorker("blob-stall")
+	release := sync.OnceFunc(func() { close(bs.release) })
+	defer release()
+
+	begin := time.Now()
+	err := EnsureBlob(context.Background(), w, path, path, nil)
+	if !errors.Is(err, errBlobStalled) || !strings.Contains(err.Error(), "stalled") {
+		t.Fatalf("stalled upload: %v", err)
+	}
+	if time.Since(begin) > 2*time.Second {
+		t.Errorf("stall noticed after %s", time.Since(begin))
+	}
+	release()
+	if err := EnsureBlob(context.Background(), w, path, path, nil); err != nil {
+		t.Fatal(err)
+	}
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
+	if !bytes.Equal(bs.data, content) || len(bs.puts) != 2 || bs.puts[1] != "1048576" {
+		t.Errorf("resume: %d bytes, PUT offsets %v", len(bs.data), bs.puts)
+	}
+}
+
+func TestRunnerTransportCloseCutsRequests(t *testing.T) {
+	arrived := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		arrived <- struct{}{}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	fakeRunnerRoutes(t, srv, nil)
+	rt := NewRunnerTransport(testWorker("rt-close"))
+	errc := make(chan error, 1)
+	go func() {
+		_, err := (&http.Client{Transport: rt}).Get("http://cluster-worker/completion")
+		errc <- err
+	}()
+	<-arrived
+	reason := errors.New("lease ran out")
+	rt.Close(reason)
+	select {
+	case err := <-errc:
+		if !errors.Is(err, reason) {
+			t.Errorf("got %v, want %v", err, reason)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the request still waits after Close")
 	}
 }
 

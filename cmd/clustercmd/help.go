@@ -296,7 +296,9 @@ Rules for single models win over the policy and over tensor parallelism:
           together are shared between them, so several requests finish
           sooner than on one machine; one request alone is not faster.
           It needs one worker with a native runner and room for the whole
-          model on each machine, else the model is placed as under auto
+          model on each machine; else the model goes to the worker alone
+          when it fits there, to this machine when it fits here, and is
+          placed as under auto otherwise
   auto    remove the rule
 
 The worker serves up to max_slots models at once (3 by default), each on an

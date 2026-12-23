@@ -101,7 +101,7 @@ func selectClusterPlacement(model string, systemInfo ml.SystemInfo, local, remot
 	capacity -= min(keepFree, capacity)
 
 	if place == cluster.PlaceBoth {
-		selected, launchOpts, reason := selectBothPlacement(group, remote, predictedVRAM, capacity, keepFree, opts)
+		selected, launchOpts, fallback, reason := selectBothPlacement(group, remote, predictedVRAM, capacity, keepFree, opts)
 		if reason == "" {
 			slog.Info("running the whole model on this machine and on the cluster worker at once", "model", model,
 				"predicted", format.HumanBytes2(predictedVRAM),
@@ -110,13 +110,22 @@ func selectClusterPlacement(model string, systemInfo ml.SystemInfo, local, remot
 			logSelectedGPUGroup(append(local, remote...), selected)
 			return selected, launchOpts
 		}
-		// as if the model had no rule: tensor parallelism when it is on and
-		// the request does not forbid it, else the policy
-		place = cfg.PolicyPlacement(predictedVRAM)
-		if cfg.Tensor && (opts.ClusterTensor == nil || *opts.ClusterTensor) {
-			place = cluster.PlaceTensor
+		place = fallback
+		if place == "" {
+			// as if the model had no rule: tensor parallelism when it is on and
+			// the request does not forbid it, else the policy
+			place = cfg.PolicyPlacement(predictedVRAM)
+			if cfg.Tensor && (opts.ClusterTensor == nil || *opts.ClusterTensor) {
+				place = cluster.PlaceTensor
+			}
 		}
-		slog.Info("model cannot run on both machines at once, placing it as without a rule", "model", model, "reason", reason, "placement", place)
+		slog.Info("model cannot run on both machines at once", "model", model, "placement", place, "reason", reason)
+		// a request that forced both must not make the runner build a pair of
+		// llama-servers for a placement on one side only
+		opts.ClusterBoth = nil
+		if place == cluster.PlaceHere {
+			return localOnly(reason)
+		}
 	}
 
 	if place == cluster.PlaceTensor {
@@ -199,9 +208,13 @@ func selectClusterPlacement(model string, systemInfo ml.SystemInfo, local, remot
 // selectBothPlacement places the whole model on this machine and on one
 // worker at once: the devices of this machine and of the worker, each side
 // loading all of it. It fits here by the test auto uses to keep a model here
-// and there by the test the rule worker uses. It returns why that is not
-// possible.
-func selectBothPlacement(group, remote []ml.DeviceInfo, predictedVRAM, capacity, keepFree uint64, opts api.Options) ([]ml.DeviceInfo, api.Options, string) {
+// and there by the test the rule worker uses. When that is not possible it
+// returns why, and the placement that keeps the model on one machine:
+// the worker when it fits there, since it then runs on a runner of its own
+// at full speed, else this machine when it fits here. An empty fallback
+// means as without a rule, also with more than one worker: a split by layers
+// over RPC is the only way left and the policy decides on it.
+func selectBothPlacement(group, remote []ml.DeviceInfo, predictedVRAM, capacity, keepFree uint64, opts api.Options) (selected []ml.DeviceInfo, launchOpts api.Options, fallback, reason string) {
 	var workers []ml.DeviceInfo
 	var workersFree uint64
 	for _, d := range remote {
@@ -210,23 +223,26 @@ func selectBothPlacement(group, remote []ml.DeviceInfo, predictedVRAM, capacity,
 			workersFree += d.FreeMemory
 		}
 	}
-	switch n := len(cluster.Endpoints(workers)); {
-	case n == 0:
-		return nil, opts, "no cluster worker has free memory"
+	n := len(cluster.Endpoints(workers))
+	fitsHere := predictedVRAM == 0 || predictedVRAM <= capacity*clusterLocalFitPercent/100
+	fitsWorker := n == 1 && predictedVRAM <= workersFree*clusterLocalFitPercent/100
+	switch {
 	case n > 1:
-		return nil, opts, fmt.Sprintf("needs one worker, found %d", n)
+		return nil, opts, "", fmt.Sprintf("needs one worker, found %d", n)
+	case fitsHere && fitsWorker:
+		launchOpts = opts
+		launchOpts.MainGPU = nil
+		on := true
+		launchOpts.ClusterBoth = &on
+		return append(withFitMargin(group, keepFree), workers...), launchOpts, "", ""
+	case fitsWorker:
+		return nil, opts, cluster.PlaceWorker, "the model does not fit on this machine"
+	case fitsHere && n == 0:
+		return nil, opts, cluster.PlaceHere, "no cluster worker has free memory"
+	case fitsHere:
+		return nil, opts, cluster.PlaceHere, "the model does not fit on the worker"
 	}
-	if predictedVRAM > 0 && predictedVRAM > capacity*clusterLocalFitPercent/100 {
-		return nil, opts, "the model does not fit on this machine"
-	}
-	if predictedVRAM > workersFree*clusterLocalFitPercent/100 {
-		return nil, opts, "the model does not fit on the worker"
-	}
-	launchOpts := opts
-	launchOpts.MainGPU = nil
-	on := true
-	launchOpts.ClusterBoth = &on
-	return append(withFitMargin(group, keepFree), workers...), launchOpts, ""
+	return nil, opts, "", "the model fits neither on this machine nor on the worker"
 }
 
 // tensorSlack is the share of the model, on top of its half, that each

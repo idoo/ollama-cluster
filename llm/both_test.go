@@ -11,7 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cluster"
+	"github.com/ollama/ollama/fs/gguf"
+	gguftest "github.com/ollama/ollama/internal/testutil/gguf"
 	"github.com/ollama/ollama/ml"
 )
 
@@ -23,7 +26,8 @@ type fakeSide struct {
 	gate     chan struct{} // when set, a completion waits for it
 	calls    atomic.Int32
 	exited   atomic.Bool
-	failGone bool // a completion fails without output, as a runner that is gone
+	failGone  bool // a completion fails without output, as a runner that is gone
+	failAlive bool // a completion fails without output while the runner still reports alive
 	closed   atomic.Bool
 	vram     uint64
 	// tps is the decode rate a calibration and a finished request report; 0
@@ -53,7 +57,8 @@ func (f *fakeSide) Completion(ctx context.Context, req CompletionRequest, fn fun
 		if tps == 0 {
 			return errors.New("calibration failed")
 		}
-		fn(CompletionResponse{Done: true, EvalCount: tps, EvalDuration: time.Second})
+		// as many tokens as a calibration asks for at the given rate
+		fn(CompletionResponse{Done: true, EvalCount: tps * bothCalibrationTokens, EvalDuration: bothCalibrationTokens * time.Second})
 		return nil
 	}
 	f.calls.Add(1)
@@ -64,12 +69,17 @@ func (f *fakeSide) Completion(ctx context.Context, req CompletionRequest, fn fun
 		f.exited.Store(true)
 		return errors.New("connection refused")
 	}
+	if f.failAlive {
+		return errors.New("unexpected server status: 503")
+	}
 	if f.gate != nil {
 		<-f.gate
 	}
-	fn(CompletionResponse{Done: true, EvalCount: f.tps, EvalDuration: time.Second})
+	fn(CompletionResponse{Done: true, EvalCount: f.tps * bothCalibrationTokens, EvalDuration: bothCalibrationTokens * time.Second})
 	return nil
 }
+
+func (f *fakeSide) MemorySize() (total, vram uint64) { return f.vram, f.vram }
 
 func (f *fakeSide) HasExited() bool              { return f.exited.Load() }
 func (f *fakeSide) Close() error                 { f.closed.Store(true); return nil }
@@ -255,7 +265,7 @@ func scheduleTails(t *testing.T, here, worker sideSpeeds, c, waiting int) (taken
 	defer b.mu.Unlock()
 	b.inflight = [2]int{c, 16}
 	for range waiting {
-		b.queue = append(b.queue, &bothWaiter{ch: make(chan bothAssignment, 1)})
+		b.queue = append(b.queue, &bothWaiter{ch: make(chan bothAssignment, 1), pin: -1})
 	}
 	b.schedule()
 	return b.inflight[bothLocal] - c, len(b.queue)
@@ -422,10 +432,13 @@ func TestBothCalibration(t *testing.T) {
 	bothRetryFirst = 10 * time.Millisecond
 	t.Cleanup(func() { bothRetryFirst = old })
 	var b *bothRunner
-	var inflightSeen atomic.Int32
+	// a calibration stream counts as running on its side
+	var uncounted atomic.Int32
 	notInFlight := func() {
 		b.mu.Lock()
-		inflightSeen.Add(int32(b.inflight[bothLocal] + b.inflight[bothRemote]))
+		if b.inflight[bothLocal]+b.inflight[bothRemote] == 0 {
+			uncounted.Add(1)
+		}
 		b.mu.Unlock()
 	}
 	local := &fakeSide{tps: 31, tpsLoaded: 12, onCalibrate: notInFlight}
@@ -462,13 +475,13 @@ func TestBothCalibration(t *testing.T) {
 		t.Errorf("calibrations %d/%d, requests %d/%d", local.calibration.Load(), remote.calibration.Load(), local.calls.Load(), remote.calls.Load())
 	}
 
-	b.remoteDown(errors.New("test"))
+	b.remoteDown(nil, errors.New("test"))
 	waitFor("calibration of the restarted worker side", func() bool { return measured([2]float64{31, 50}, [2]float64{12, 20}) })
 	if fresh.calibration.Load() != 4 || local.calibration.Load() != 4 {
 		t.Errorf("calibrations: restarted worker %d, here %d", fresh.calibration.Load(), local.calibration.Load())
 	}
-	if inflightSeen.Load() != 0 {
-		t.Errorf("a calibration was counted in flight")
+	if uncounted.Load() != 0 {
+		t.Errorf("%d calibration streams were not counted as running", uncounted.Load())
 	}
 }
 
@@ -566,8 +579,135 @@ func TestBothVRAMByGPU(t *testing.T) {
 	if got := b.VRAMByGPU(r[0].DeviceID); got != 7 {
 		t.Errorf("worker device %d", got)
 	}
-	b.remoteDown(errors.New("test"))
+	// while the worker side is started again its devices keep its last size
+	b.remoteDown(nil, errors.New("test"))
+	if got := b.VRAMByGPU(r[0].DeviceID); got != 7 {
+		t.Errorf("worker device while it reloads %d, want its last size 7", got)
+	}
+	if total, vram := b.MemorySize(); total != 107 || vram != 107 {
+		t.Errorf("memory while the worker reloads %d/%d, want 107", total, vram)
+	}
+	b.Close()
 	if got := b.VRAMByGPU(r[0].DeviceID); got != 0 {
-		t.Errorf("worker device while down %d", got)
+		t.Errorf("worker device after Close %d", got)
+	}
+}
+
+// A worker side that never ran reports what this machine's side holds while
+// it is started.
+func TestBothVRAMFirstStart(t *testing.T) {
+	b := newTestBoth(t, &fakeSide{vram: 100}, nil, nil)
+	b.remoteDown(nil, errors.New("starting it failed"))
+	_, r := bothDevices()
+	if got := b.VRAMByGPU(r[0].DeviceID); got != 100 {
+		t.Errorf("worker device during its first start %d, want this machine's 100", got)
+	}
+}
+
+// A failure reported for a worker side that has been replaced leaves the
+// replacement up.
+func TestBothStaleRemoteDown(t *testing.T) {
+	old, fresh := &fakeSide{}, &fakeSide{}
+	b := newTestBoth(t, &fakeSide{}, fresh, nil)
+	b.remoteDown(old, errors.New("late failure of the old side"))
+	if b.currentRemote() != LlamaServer(fresh) || fresh.closed.Load() {
+		t.Errorf("the healthy replacement was taken down")
+	}
+}
+
+// A request that fails on the worker before any output while the worker
+// still reports alive is answered from this machine; the worker stays up.
+func TestBothPreOutputFailureOnAliveWorker(t *testing.T) {
+	local, remote := &fakeSide{}, &fakeSide{failAlive: true}
+	b := newTestBoth(t, local, remote, nil)
+	if err := b.Completion(t.Context(), CompletionRequest{}, func(CompletionResponse) {}); err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	if remote.calls.Load() != 1 || local.calls.Load() != 1 {
+		t.Errorf("worker %d, here %d; want one each", remote.calls.Load(), local.calls.Load())
+	}
+	if b.currentRemote() == nil || remote.closed.Load() {
+		t.Error("the worker side was marked down by a failure alone")
+	}
+}
+
+// A sample shorter than a calibration measures nothing.
+func TestBothShortSampleIgnored(t *testing.T) {
+	b := newTestBoth(t, &fakeSide{}, &fakeSide{}, nil)
+	b.mu.Lock()
+	w := &bothWaiter{ch: make(chan bothAssignment, 1)}
+	b.assign(w, bothLocal)
+	b.mu.Unlock()
+	b.done(<-w.ch, 1, time.Microsecond)
+	if b.hasAlone[bothLocal] || b.hasLoaded[bothLocal] {
+		t.Errorf("a 1-token answer gave a speed: %v", b.speedAlone)
+	}
+}
+
+// A request arriving while a side calibrates runs only in the slots the
+// calibration leaves, and the calibration sample is dropped.
+func TestBothRequestDuringCalibration(t *testing.T) {
+	q := newQueueBench(t, 2, sideSpeeds{}, sideSpeeds{}, false)
+	calGate := make(chan struct{})
+	inCal := make(chan struct{}, 1)
+	q.local.tps = 30
+	q.local.onCalibrate = func() {
+		select {
+		case inCal <- struct{}{}:
+			<-calGate
+		default:
+		}
+	}
+	calibrated := make(chan struct{})
+	go func() {
+		defer close(calibrated)
+		q.b.calibrate()
+	}()
+	<-inCal
+	// the calibration holds one of the two slots: one request runs, one waits
+	q.submit(t.Context(), 2)
+	if w, h, _ := q.state(); w != 1 || h != 2 {
+		t.Errorf("waiting %d, running here %d (calibration included); want 1 and 2", w, h)
+	}
+	close(calGate)
+	<-calibrated
+	q.b.mu.Lock()
+	alone := q.b.hasAlone[bothLocal]
+	q.b.mu.Unlock()
+	if alone {
+		t.Error("the calibration sample taken beside a request was kept")
+	}
+}
+
+// An embedding model gets the plain runner of this machine, not a composite.
+func TestBothEmbeddingGetsPlainRunner(t *testing.T) {
+	plain := &fakeSide{}
+	old := bothPlainRunner
+	bothPlainRunner = func([]ml.DeviceInfo, string, *gguf.Model, []string, []string, api.Options, int, string, LlamaServerConfig) (LlamaServer, error) {
+		return plain, nil
+	}
+	t.Cleanup(func() { bothPlainRunner = old })
+	f := loadTestGGUF(t, gguftest.KV{"general.architecture": "bert", "bert.pooling_type": uint32(1)})
+	l, r := bothDevices()
+	s, err := newBothServer(append(l, r...), "embed.gguf", f, nil, nil, api.Options{}, 1, "", LlamaServerConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s != LlamaServer(plain) {
+		t.Errorf("embedding model got %T, want the plain runner", s)
+	}
+}
+
+// After Close every waiting and arriving request fails at once.
+func TestBothRequestsAfterClose(t *testing.T) {
+	q := newQueueBench(t, 1, sideSpeeds{}, sideSpeeds{}, false)
+	q.submit(t.Context(), 1)
+	waiting := q.submit(t.Context(), 1)
+	q.b.Close()
+	if err := <-waiting; !errors.Is(err, errBothUnloaded) {
+		t.Errorf("waiting request: %v", err)
+	}
+	if err := q.b.Completion(t.Context(), CompletionRequest{}, func(CompletionResponse) {}); !errors.Is(err, errBothUnloaded) {
+		t.Errorf("arriving request: %v", err)
 	}
 }

@@ -46,6 +46,36 @@ type remoteRun struct {
 	finish func(error)
 }
 
+// remoteStart holds the cancel of a native runner's upload and start while
+// it runs, so that closing the runner stops a long upload.
+type remoteStart struct {
+	mu     sync.Mutex
+	cancel context.CancelFunc
+}
+
+// remoteStartContext is the context of one start; done ends it.
+func (s *llamaServerRunner) remoteStartContext() (ctx context.Context, done func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s.remoteStarting.mu.Lock()
+	s.remoteStarting.cancel = cancel
+	s.remoteStarting.mu.Unlock()
+	return ctx, func() {
+		s.remoteStarting.mu.Lock()
+		s.remoteStarting.cancel = nil
+		s.remoteStarting.mu.Unlock()
+		cancel()
+	}
+}
+
+// cancelRemoteStart interrupts a start of a native runner in progress.
+func (s *llamaServerRunner) cancelRemoteStart() {
+	s.remoteStarting.mu.Lock()
+	defer s.remoteStarting.mu.Unlock()
+	if s.remoteStarting.cancel != nil {
+		s.remoteStarting.cancel()
+	}
+}
+
 // nativeWorker returns the worker to start a native runner on, or nil when
 // the model has to run from this machine: some device is local, the devices
 // belong to more than one worker, the placement asked for tensor parallelism
@@ -210,6 +240,8 @@ func buildRunnerStart(launch llamaServerLaunchConfig) (cluster.RunnerStart, map[
 // there and follows it: its output goes to the writer a local llama-server
 // writes to, and its lease is renewed for as long as this runner lives.
 func (s *llamaServerRunner) startRemote() error {
+	startCtx, startDone := s.remoteStartContext()
+	defer startDone()
 	worker := *s.launch.native
 	start, files, err := buildRunnerStart(s.launch)
 	if err != nil {
@@ -243,14 +275,22 @@ func (s *llamaServerRunner) startRemote() error {
 		}
 		// a file the worker has already answers without progress callbacks
 		s.noteLoadActivity(time.Now())
-		if err := cluster.EnsureBlob(context.Background(), worker, ref, files[ref], progress); err != nil {
+		if err := cluster.EnsureBlob(startCtx, worker, ref, files[ref], progress); err != nil {
 			return err
 		}
 	}
 	s.noteLoadActivity(time.Now())
 
-	remote, err := cluster.StartRunner(context.Background(), worker, start)
+	remote, err := cluster.StartRunner(startCtx, worker, start)
 	if err != nil {
+		return err
+	}
+	if err := startCtx.Err(); err != nil {
+		// closed while the worker was starting it: nothing here will stop
+		// it, so it is stopped now instead of when its lease runs out
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = remote.Stop(stopCtx)
+		cancel()
 		return err
 	}
 	slog.Info("started llama-server on cluster worker", "worker", worker.Label(), "runner", remote.Info.ID, "model", start.Model)
@@ -258,7 +298,10 @@ func (s *llamaServerRunner) startRemote() error {
 	done := make(chan struct{})
 	s.remote = remote
 	s.baseURL = remote.BaseURL()
-	s.client = &http.Client{Transport: cluster.RouteTransport(worker)}
+	// Its own transport, so that when the runner ends every request to it
+	// fails at once, also one waiting on a route that drops packets.
+	transport := cluster.NewRunnerTransport(worker)
+	s.client = &http.Client{Transport: transport}
 	s.port = 0
 	s.cmd = nil
 	s.done = done
@@ -273,6 +316,7 @@ func (s *llamaServerRunner) startRemote() error {
 			s.doneErr = err
 			close(done)
 			cancel()
+			transport.Close(err)
 		})
 	}
 	s.remoteRun = &remoteRun{cancel: cancel, finish: finish}

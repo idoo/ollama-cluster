@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -225,6 +226,12 @@ type fakeWorker struct {
 	renews  int
 	proxied []string
 	ended   *cluster.RunnerInfo // what GET of a gone runner answers; nil = 404
+
+	// blockProxy makes proxied requests hang until the client leaves, as on
+	// a route that drops packets; putStarted, when set, makes uploads do the
+	// same and is closed as the first one arrives.
+	blockProxy bool
+	putStarted chan struct{}
 }
 
 func (f *fakeWorker) handler() http.Handler {
@@ -243,6 +250,18 @@ func (f *fakeWorker) handler() http.Handler {
 		w.Header().Set("Content-Length", strconv.Itoa(len(b)))
 	})
 	mux.HandleFunc("PUT /v1/blobs/{ref}", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		started := f.putStarted
+		f.putStarted = nil
+		f.mu.Unlock()
+		if started != nil {
+			// the server notices the client leaving only once the body is
+			// read
+			_, _ = io.Copy(io.Discard, r.Body)
+			close(started)
+			<-r.Context().Done()
+			return
+		}
 		b, _ := io.ReadAll(r.Body)
 		f.mu.Lock()
 		f.blobs[r.PathValue("ref")] = b
@@ -295,7 +314,13 @@ func (f *fakeWorker) handler() http.Handler {
 	mux.HandleFunc("/v1/runners/{id}/proxy/{path...}", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.proxied = append(f.proxied, r.URL.Path)
+		block := f.blockProxy
 		f.mu.Unlock()
+		if block {
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-r.Context().Done()
+			return
+		}
 		_, _ = io.WriteString(w, `{"status":"ok"}`)
 	})
 	return mux
@@ -305,12 +330,24 @@ func (f *fakeWorker) handler() http.Handler {
 // lease.
 func startFakeRemote(t *testing.T) (*llamaServerRunner, *fakeWorker, string) {
 	t.Helper()
+	fake := &fakeWorker{blobs: map[string][]byte{}}
+	s, ref := fakeRemoteRunner(t, fake)
+	if err := s.startRemote(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.stopRemote)
+	return s, fake, ref
+}
+
+// fakeRemoteRunner is a runner whose model goes to the fake worker, not
+// started yet.
+func fakeRemoteRunner(t *testing.T, fake *fakeWorker) (*llamaServerRunner, string) {
+	t.Helper()
 	t.Setenv("OLLAMA_CLUSTER_CONFIG", filepath.Join(t.TempDir(), "cluster.json"))
 	old := remoteRunnerLease
 	remoteRunnerLease = time.Second
 	t.Cleanup(func() { remoteRunnerLease = old })
 
-	fake := &fakeWorker{blobs: map[string][]byte{}}
 	srv := httptest.NewServer(fake.handler())
 	t.Cleanup(srv.Close)
 	_, portText, _ := net.SplitHostPort(srv.Listener.Addr().String())
@@ -335,11 +372,76 @@ func startFakeRemote(t *testing.T) (*llamaServerRunner, *fakeWorker, string) {
 		},
 	}
 	memWriter.runner = s
-	if err := s.startRemote(); err != nil {
+	return s, ref
+}
+
+// A request waiting on a runner that ended here (lease lost, worker
+// unreachable, stopped) fails at once with why, not when TCP gives up.
+func TestRemoteRunnerEndCutsRequests(t *testing.T) {
+	s, fake, _ := startFakeRemote(t)
+	fake.mu.Lock()
+	fake.blockProxy = true
+	fake.mu.Unlock()
+	errc := make(chan error, 1)
+	go func() {
+		resp, err := s.httpClient().Post(s.url("/completion"), "application/json", strings.NewReader("{}"))
+		if err == nil {
+			resp.Body.Close()
+		}
+		errc <- err
+	}()
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		fake.mu.Lock()
+		n := len(fake.proxied)
+		fake.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the completion did not reach the worker")
+		}
+	}
+	reason := errors.New("cluster worker t unreachable")
+	s.remoteRun.finish(reason)
+	select {
+	case err := <-errc:
+		if !errors.Is(err, reason) {
+			t.Errorf("completion failed with %v, want %v", err, reason)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the completion still waits after the runner ended")
+	}
+	if _, err := s.httpClient().Get(s.url("/health")); !errors.Is(err, reason) {
+		t.Errorf("request after the end: %v", err)
+	}
+}
+
+// Closing a runner whose model is still uploading stops the upload.
+func TestRemoteRunnerCloseStopsUpload(t *testing.T) {
+	started := make(chan struct{})
+	fake := &fakeWorker{blobs: map[string][]byte{}, putStarted: started}
+	s, _ := fakeRemoteRunner(t, fake)
+	errc := make(chan error, 1)
+	go func() { errc <- s.startRemote() }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the upload did not start")
+	}
+	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(s.stopRemote)
-	return s, fake, ref
+	select {
+	case err := <-errc:
+		if err == nil || !strings.Contains(err.Error(), "context canceled") {
+			t.Errorf("startRemote = %v, want it canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the upload goes on after Close")
+	}
+	if s.remote != nil {
+		t.Error("a runner was started after Close")
+	}
 }
 
 func TestRemoteRunnerLifecycle(t *testing.T) {

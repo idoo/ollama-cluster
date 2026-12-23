@@ -197,6 +197,21 @@ func TestSelectClusterPlacementBoth(t *testing.T) {
 	if l, r := cluster.SplitDevices(gpus); len(l) != 1 || len(r) != 1 || !both(launch) {
 		t.Fatalf("fits on both: %d local, %d remote, both %v", len(l), len(r), both(launch))
 	}
+	// short of memory here, room on the worker: the worker alone, on a
+	// runner of its own, also when the request asked for both
+	shortSys := sys
+	shortSys.FreeMemory = 30 * format.GigaByte
+	shortLocal := slices.Clone(local)
+	shortLocal[0].FreeMemory = 30 * format.GigaByte
+	yes := true
+	forced := api.DefaultOptions()
+	forced.ClusterBoth = &yes
+	for _, o := range []api.Options{api.DefaultOptions(), forced} {
+		gpus, launch = selectClusterPlacement("m", shortSys, shortLocal, []ml.DeviceInfo{a}, 40*format.GigaByte, 0, o)
+		if l, r := cluster.SplitDevices(gpus); len(l) != 0 || len(r) != 1 || launch.ClusterBoth != nil {
+			t.Fatalf("too large here, fits the worker: %d local, %d remote, both %v", len(l), len(r), launch.ClusterBoth)
+		}
+	}
 	// does not fit on the worker: as auto, it fits here
 	if gpus, launch = selectClusterPlacement("m", sys, local, []ml.DeviceInfo{a}, 70*format.GigaByte, 0, api.DefaultOptions()); len(gpus) != 1 || countRemoteDevices(gpus) != 0 || both(launch) {
 		t.Fatalf("too large for the worker: %v %v", gpus, both(launch))

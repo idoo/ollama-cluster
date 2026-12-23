@@ -87,10 +87,27 @@ type bothRunner struct {
 	wake     chan struct{} // tells the background loop that a side went down
 	maintain sync.Once     // starts the background loop after the first load
 	queue    []*bothWaiter // requests waiting for a free slot, oldest first
+	closed   bool          // Close ran: every request fails at once
+
+	// remoteFits reports whether the worker has the free memory for a new
+	// worker side of vram bytes; nil (tests) is always yes.
+	remoteFits func(vram uint64) bool
+	// lastRemote is what the worker side held when it was last up, reported
+	// for the worker's devices while it is started again so the scheduler
+	// does not see that memory as free.
+	lastRemote struct {
+		known       bool
+		total, vram uint64
+		byGPU       map[ml.DeviceID]uint64
+	}
 }
 
+// bothPlainRunner starts the runner of this machine alone when the model
+// gets no composite; tests replace it.
+var bothPlainRunner = NewLlamaServerRunner
+
 // newBothServer builds the composite, or the plain runner of this machine
-// when the worker cannot run the model itself.
+// when the worker cannot run the model itself or it is an embedding model.
 func newBothServer(gpus []ml.DeviceInfo, modelPath string, f *gguf.Model, adapters, projectors []string, opts api.Options, numParallel int, kvct string, config LlamaServerConfig) (LlamaServer, error) {
 	localGPUs, remoteGPUs := cluster.SplitDevices(gpus)
 	// the sides are plain runners: neither builds a composite again nor
@@ -100,23 +117,50 @@ func newBothServer(gpus []ml.DeviceInfo, modelPath string, f *gguf.Model, adapte
 	off := false
 	inner.ClusterTensor = &off
 
+	// the composite measures sides by generating, which an embedding
+	// llama-server refuses, so it could never pick a side
+	if f.KV().Has("pooling_type") {
+		slog.Warn("embedding model placed on both machines runs on this machine only: the sides of a model on both machines are measured by generating text, which an embedding model does not do", "model", modelPath)
+		return bothPlainRunner(localGPUs, modelPath, f, adapters, projectors, inner, numParallel, kvct, config)
+	}
 	if nativeWorker(remoteGPUs, inner) == nil {
 		slog.Warn("model placed on both machines runs on this machine only: the cluster worker cannot run it itself (an old worker build, OLLAMA_CLUSTER_NATIVE=0 or the worker does not answer)", "model", modelPath)
-		return NewLlamaServerRunner(localGPUs, modelPath, f, adapters, projectors, inner, numParallel, kvct, config)
+		return bothPlainRunner(localGPUs, modelPath, f, adapters, projectors, inner, numParallel, kvct, config)
 	}
 
 	startRemote := func() (LlamaServer, error) {
+		// asked first, so a worker that lost its runners feature never
+		// gets a llama-server of this machine joining it over RPC
+		if nativeWorker(remoteGPUs, inner) == nil {
+			return nil, errors.New("the cluster worker does not run models itself now")
+		}
 		s, err := NewLlamaServerRunner(remoteGPUs, modelPath, f, adapters, projectors, inner, numParallel, kvct, config)
 		if err != nil {
 			return nil, err
 		}
-		// the worker may have lost the runners feature since the check; a
-		// runner over RPC would take the worker's devices for nothing
+		// the feature may have gone between the check and the start
 		if n, ok := any(s).(interface{ ClusterNative() bool }); !ok || !n.ClusterNative() {
 			_ = s.Close()
 			return nil, errors.New("the cluster worker no longer runs models itself")
 		}
 		return s, nil
+	}
+	remoteFits := func(vram uint64) bool {
+		w := nativeWorker(remoteGPUs, inner)
+		if w == nil {
+			return false
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), nativeWorkerProbe)
+		defer cancel()
+		st := cluster.CheckWorker(ctx, *w).Status
+		if st == nil {
+			return false
+		}
+		var free uint64
+		for _, d := range st.Devices {
+			free += d.FreeMemory
+		}
+		return free >= vram
 	}
 
 	var (
@@ -138,8 +182,9 @@ func newBothServer(gpus []ml.DeviceInfo, modelPath string, f *gguf.Model, adapte
 		return nil, err
 	}
 	b := newBothRunner(local, remote, localGPUs, remoteGPUs, numParallel, startRemote)
+	b.remoteFits = remoteFits
 	if remoteErr != nil {
-		b.remoteDown(fmt.Errorf("starting it: %w", remoteErr))
+		b.remoteDown(nil, fmt.Errorf("starting it: %w", remoteErr))
 	}
 	return b, nil
 }
@@ -173,19 +218,28 @@ func (b *bothRunner) ClusterBoth() bool {
 // ClusterNative is false: the composite also runs on this machine.
 func (b *bothRunner) ClusterNative() bool { return false }
 
-// remoteDown closes the worker side; the background loop starts it again.
-// Called with b.mu not held.
-func (b *bothRunner) remoteDown(why error) {
+// remoteDown closes the worker side that failed; the background loop starts
+// it again. A failure reported for a side that has been replaced since
+// changes nothing, so it can never close the healthy replacement; failed
+// nil means the current side. Called with b.mu not held.
+func (b *bothRunner) remoteDown(failed LlamaServer, why error) {
 	b.mu.Lock()
 	r := b.remote
+	if failed != nil && failed != r {
+		b.mu.Unlock()
+		return
+	}
+	if r != nil {
+		b.rememberRemote(r)
+	}
 	b.remote = nil
 	b.forget(bothRemote)
-	// what waits goes to this machine now
-	b.schedule()
 	if !b.retrying && b.ctx.Err() == nil {
 		b.retrying = true
 		b.nextRetry = time.Now().Add(b.retryDelay)
 	}
+	// what waits goes to this machine now
+	b.schedule()
 	b.mu.Unlock()
 	slog.Warn("model on both machines serves from this machine only: the cluster worker side failed; trying it again in the background", "error", why)
 	if r != nil {
@@ -195,6 +249,40 @@ func (b *bothRunner) remoteDown(why error) {
 	case b.wake <- struct{}{}:
 	default:
 	}
+}
+
+// rememberRemote keeps the memory a worker side holds, for the time it is
+// started again. Called with b.mu held; the side's methods do not take it.
+func (b *bothRunner) rememberRemote(r LlamaServer) {
+	total, vram := r.MemorySize()
+	byGPU := make(map[ml.DeviceID]uint64, len(b.remoteGPUs))
+	for _, g := range b.remoteGPUs {
+		byGPU[g.DeviceID] = r.VRAMByGPU(g.DeviceID)
+	}
+	if total == 0 && vram == 0 {
+		return
+	}
+	b.lastRemote.known = true
+	b.lastRemote.total, b.lastRemote.vram, b.lastRemote.byGPU = total, vram, byGPU
+}
+
+// pendingRemote is what a worker side being started holds: its last known
+// size, or for the first start what this machine's side holds, all on the
+// worker's first device as a native runner reports it. ok is false when no
+// worker side is being started. Called with b.mu held.
+func (b *bothRunner) pendingRemote() (total, vram uint64, byGPU map[ml.DeviceID]uint64, ok bool) {
+	if b.remote != nil || !b.retrying || b.closed {
+		return 0, 0, nil, false
+	}
+	if b.lastRemote.known {
+		return b.lastRemote.total, b.lastRemote.vram, b.lastRemote.byGPU, true
+	}
+	total, vram = b.local.MemorySize()
+	byGPU = map[ml.DeviceID]uint64{}
+	if len(b.remoteGPUs) > 0 {
+		byGPU[b.remoteGPUs[0].DeviceID] = vram
+	}
+	return total, vram, byGPU, true
 }
 
 // startMaintain starts the one background loop of the composite once the
@@ -248,6 +336,17 @@ func (b *bothRunner) maintainLoop() {
 // restartRemote starts and loads a new worker side; a failure doubles the
 // wait before the next try.
 func (b *bothRunner) restartRemote() {
+	// the memory may have gone to another model meanwhile
+	b.mu.Lock()
+	_, need, _, _ := b.pendingRemote()
+	b.mu.Unlock()
+	if b.remoteFits != nil && !b.remoteFits(need) {
+		b.mu.Lock()
+		b.nextRetry = time.Now().Add(b.retryDelay)
+		b.mu.Unlock()
+		slog.Info("the cluster worker has no room for the worker side of a model on both machines now; trying again later", "need", need)
+		return
+	}
 	r, err := b.startRemote()
 	if err == nil {
 		b.mu.Lock()
@@ -282,9 +381,12 @@ func (b *bothRunner) restartRemote() {
 	slog.Info("the cluster worker side of a model on both machines serves again")
 }
 
-// calibrate measures the speeds of every side that is up and lacks them:
-// one short greedy generation alone, then N at once, through the path
-// requests take. It is not counted in flight and nobody sees its output.
+// calibrate measures the speeds of every side that is up, idle and lacks
+// them: one short greedy generation alone, then N at once, through the path
+// requests take. Its streams count as running on their side, so no request
+// runs beside them beyond the side's slots; a sample during which a request
+// started on the side is dropped and taken again at the next tick. Nobody
+// sees its output.
 func (b *bothRunner) calibrate() {
 	b.mu.Lock()
 	servers := [2]LlamaServer{b.local, b.remote}
@@ -304,13 +406,35 @@ func (b *bothRunner) calibrate() {
 				count, d = r.EvalCount, r.EvalDuration
 			}
 		})
-		if err == nil && (count <= 0 || d <= 0) {
-			err = errors.New("no decode metrics")
+		if err == nil && (count < bothCalibrationTokens || d <= 0) {
+			err = fmt.Errorf("%d tokens are too few to measure", count)
 		}
 		if err != nil {
 			return 0, err
 		}
 		return float64(count) / d.Seconds(), nil
+	}
+	current := func(side int, s LlamaServer) bool {
+		return (side == bothLocal && s == b.local) || (side == bothRemote && s == b.remote)
+	}
+	// reserve takes k slots of an idle side; release gives them back and
+	// reports whether a request started there meanwhile
+	reserve := func(side int, s LlamaServer, k int) (uint64, bool) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if b.closed || !current(side, s) || b.inflight[side] != 0 {
+			return 0, false
+		}
+		b.inflight[side] += k
+		b.starts[side] += uint64(k)
+		return b.starts[side], true
+	}
+	release := func(side, k int, seq uint64) bool {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.inflight[side] -= k
+		b.schedule()
+		return b.starts[side] != seq
 	}
 	var wg sync.WaitGroup
 	for side, s := range servers {
@@ -322,9 +446,19 @@ func (b *bothRunner) calibrate() {
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(b.ctx, bothCalibrationTimeout)
 			defer cancel()
+			seq, ok := reserve(side, s, 1)
+			if !ok {
+				return
+			}
 			alone, err := generate(ctx, s, bothCalibrationPrompt)
+			if moved := release(side, 1, seq); err == nil && moved {
+				err = errors.New("a request started beside it")
+			}
 			var loaded float64
 			if err == nil {
+				if seq, ok = reserve(side, s, n); !ok {
+					return
+				}
 				rates := make([]float64, n)
 				errs := make([]error, n)
 				var all sync.WaitGroup
@@ -337,6 +471,9 @@ func (b *bothRunner) calibrate() {
 				}
 				all.Wait()
 				err = errors.Join(errs...)
+				if moved := release(side, n, seq); err == nil && moved {
+					err = errors.New("a request started beside it")
+				}
 				for _, r := range rates {
 					loaded += r / float64(n)
 				}
@@ -348,7 +485,7 @@ func (b *bothRunner) calibrate() {
 			b.mu.Lock()
 			defer b.mu.Unlock()
 			// the worker side may have been replaced meanwhile
-			if (side == bothLocal && s == b.local) || (side == bothRemote && s == b.remote) {
+			if current(side, s) {
 				b.recordSpeed(side, false, alone)
 				b.recordSpeed(side, true, loaded)
 			}
@@ -364,7 +501,7 @@ func (b *bothRunner) aliveRemote() LlamaServer {
 	r := b.remote
 	b.mu.Unlock()
 	if r != nil && r.HasExited() {
-		b.remoteDown(errors.New("its runner exited"))
+		b.remoteDown(r, errors.New("its runner exited"))
 		return nil
 	}
 	return r
@@ -388,7 +525,7 @@ func (b *bothRunner) both(fn func(s LlamaServer, gpus []ml.DeviceInfo) error) er
 	err := fn(b.local, b.localGPUs)
 	wg.Wait()
 	if r != nil && remoteErr != nil {
-		b.remoteDown(remoteErr)
+		b.remoteDown(r, remoteErr)
 	}
 	return err
 }
@@ -431,19 +568,38 @@ func (b *bothRunner) Ping(ctx context.Context) error { return b.local.Ping(ctx) 
 // when that side has a free slot, so nothing waits inside a side, where it
 // could no longer move to the other one.
 type bothWaiter struct {
-	ch chan bothAssignment // receives the side once; buffered
+	ch  chan bothAssignment // receives the side once; buffered
+	pin int                 // the only side it may run on; -1 any
 }
 
 type bothAssignment struct {
 	side int
-	s    LlamaServer // nil: no side runs, the request fails
+	s    LlamaServer // nil: the request fails with err
+	err  error
 	// what decides which speed the request's decode rate feeds
 	seq        uint64 // starts on the side after it started
 	aloneStart bool   // nothing else ran on the side at its start
 	fullStart  bool   // the side ran N with it at its start
 }
 
-var errBothNoSide = errors.New("model on both machines: no side is running")
+var (
+	errBothNoSide   = errors.New("model on both machines: no side is running")
+	errBothUnloaded = errors.New("model on both machines was unloaded")
+)
+
+// sideEnded reports whether a side's runner has ended. For a process of
+// this machine that is any end, a signal included, which an exit code does
+// not show.
+func sideEnded(s LlamaServer) bool {
+	if r, ok := s.(*llamaServerRunner); ok && r.remote == nil && r.done != nil {
+		select {
+		case <-r.done:
+			return true
+		default:
+		}
+	}
+	return s.HasExited()
+}
 
 // measured reports whether the side has both speeds. Called with b.mu held.
 func (b *bothRunner) measured(side int) bool {
@@ -504,9 +660,58 @@ func (b *bothRunner) assign(w *bothWaiter, side int) {
 // it; the 1.5 is the half round the better side needs on average for what
 // it runs now plus the tail's own round. One side up, or only one measured,
 // serves the queue in order.
+//
+// A request pinned to a side, one that failed on the worker without output,
+// runs only there, before the others.
 func (b *bothRunner) schedule() {
-	localUp := !b.local.HasExited()
+	fail := func(err error) {
+		for _, w := range b.queue {
+			w.ch <- bothAssignment{side: -1, err: err}
+		}
+		b.queue = nil
+	}
+	if b.closed {
+		fail(errBothUnloaded)
+		return
+	}
+	localUp := !sideEnded(b.local)
 	remoteUp := b.remote != nil
+	up := [2]bool{localUp, remoteUp}
+	if !localUp && !remoteUp {
+		fail(errBothNoSide)
+		return
+	}
+	// pinned requests first: their side or nothing
+	for i := 0; i < len(b.queue); {
+		w := b.queue[i]
+		switch {
+		case w.pin < 0:
+			i++
+		case !up[w.pin]:
+			b.queue = slices.Delete(b.queue, i, i+1)
+			w.ch <- bothAssignment{side: -1, err: errBothNoSide}
+		case b.inflight[w.pin] < b.parallel:
+			b.queue = slices.Delete(b.queue, i, i+1)
+			b.assign(w, w.pin)
+		default:
+			i++
+		}
+	}
+	free := func() []int {
+		var idx []int
+		for i, w := range b.queue {
+			if w.pin < 0 {
+				idx = append(idx, i)
+			}
+		}
+		return idx
+	}
+	take := func(i, side int) {
+		w := b.queue[i]
+		b.queue = slices.Delete(b.queue, i, i+1)
+		b.assign(w, side)
+	}
+
 	only := -1
 	switch {
 	case localUp && remoteUp:
@@ -520,24 +725,20 @@ func (b *bothRunner) schedule() {
 		}
 	case localUp:
 		only = bothLocal
-	case remoteUp:
-		only = bothRemote
 	default:
-		for _, w := range b.queue {
-			w.ch <- bothAssignment{side: -1}
-		}
-		b.queue = nil
-		return
+		only = bothRemote
 	}
 	n := float64(b.parallel)
-	for len(b.queue) > 0 {
+	for {
+		idx := free()
+		if len(idx) == 0 {
+			return
+		}
 		if only >= 0 {
 			if b.inflight[only] >= b.parallel {
 				return
 			}
-			w := b.queue[0]
-			b.queue = b.queue[1:]
-			b.assign(w, only)
+			take(idx[0], only)
 			continue
 		}
 		better := bothRemote
@@ -546,17 +747,13 @@ func (b *bothRunner) schedule() {
 		}
 		other := 1 - better
 		if b.inflight[better] < b.parallel {
-			w := b.queue[0]
-			b.queue = b.queue[1:]
-			b.assign(w, better)
+			take(idx[0], better)
 			continue
 		}
 		if b.inflight[other] < b.parallel {
-			p := float64(len(b.queue) - 1)
+			p := float64(len(idx) - 1)
 			if 1/b.est(other, b.inflight[other]) < (p/n+1.5)/b.speedLoaded[better] {
-				w := b.queue[len(b.queue)-1]
-				b.queue = b.queue[:len(b.queue)-1]
-				b.assign(w, other)
+				take(idx[len(idx)-1], other)
 				continue
 			}
 		}
@@ -565,10 +762,11 @@ func (b *bothRunner) schedule() {
 }
 
 // wait queues a request, at the head when it comes back from a side that
-// is gone, and returns the side it is given. A request whose context ends
-// while it waits leaves the queue with the context's error.
-func (b *bothRunner) wait(ctx context.Context, head bool) (bothAssignment, error) {
-	w := &bothWaiter{ch: make(chan bothAssignment, 1)}
+// is gone and pinned to a side when pin is not -1, and returns the side it
+// is given. A request whose context ends while it waits leaves the queue
+// with the context's error.
+func (b *bothRunner) wait(ctx context.Context, head bool, pin int) (bothAssignment, error) {
+	w := &bothWaiter{ch: make(chan bothAssignment, 1), pin: pin}
 	b.mu.Lock()
 	if head {
 		b.queue = append([]*bothWaiter{w}, b.queue...)
@@ -581,7 +779,7 @@ func (b *bothRunner) wait(ctx context.Context, head bool) (bothAssignment, error
 	select {
 	case a := <-w.ch:
 		if a.s == nil {
-			return bothAssignment{}, errBothNoSide
+			return bothAssignment{}, a.err
 		}
 		return a, nil
 	case <-ctx.Done():
@@ -613,7 +811,9 @@ func (b *bothRunner) done(a bothAssignment, evalCount int, evalDuration time.Dur
 	// after it, nothing else runs now
 	alone := a.aloneStart && a.seq == b.starts[side] && b.inflight[side] == 1
 	b.inflight[side]--
-	if evalCount > 0 && evalDuration > 0 {
+	// fewer tokens than a calibration measure only the start of a stream:
+	// one token alone would read as an absurd speed
+	if evalCount >= bothCalibrationTokens && evalDuration > 0 {
 		tps := float64(evalCount) / evalDuration.Seconds()
 		switch {
 		case b.parallel == 1 && alone:
@@ -651,13 +851,16 @@ func (b *bothRunner) recordSpeed(side int, loaded bool, tps float64) {
 }
 
 // dispatch runs a generating request on the side the queue gives it. A
-// request whose side is gone before it answered anything goes back to the
-// head of the queue once.
+// request that fails on the worker side before it answered anything, with
+// its own context alive, is tried once more on this machine: the worker
+// side may be dead before it is marked exited, and only an exit marks it
+// down. One whose side of this machine ended goes to the worker once.
 func (b *bothRunner) dispatch(ctx context.Context, run func(s LlamaServer, output func()) (evalCount int, evalDuration time.Duration, err error)) error {
 	// a worker side that exited is marked down first
 	b.aliveRemote()
+	pin := -1
 	for attempt := 0; ; attempt++ {
-		a, err := b.wait(ctx, attempt > 0)
+		a, err := b.wait(ctx, attempt > 0, pin)
 		if err != nil {
 			return err
 		}
@@ -665,16 +868,19 @@ func (b *bothRunner) dispatch(ctx context.Context, run func(s LlamaServer, outpu
 		produced := false
 		n, d, err := run(s, func() { produced = true })
 		b.done(a, n, d)
-		if err == nil || produced || attempt > 0 || !s.HasExited() {
+		if err == nil || produced || attempt > 0 || ctx.Err() != nil {
 			return err
 		}
 		if side == bothRemote {
-			b.remoteDown(fmt.Errorf("its runner exited: %w", err))
-		} else if b.aliveRemote() == nil {
-			// this machine gone and no worker: the composite is gone
+			if s.HasExited() {
+				b.remoteDown(s, fmt.Errorf("its runner exited: %w", err))
+			}
+			pin = bothLocal
+		} else if !sideEnded(s) || b.aliveRemote() == nil {
+			// a failure of this machine's own, or nowhere else to go
 			return err
 		}
-		slog.Warn("model on both machines: the "+bothSideNames[side]+" side is gone, sending the request to the other side", "error", err)
+		slog.Warn("model on both machines: the request failed on "+bothSideNames[side]+" before any output, sending it to the other side", "error", err)
 	}
 }
 
@@ -736,6 +942,10 @@ func (b *bothRunner) ModelPath() string { return b.local.ModelPath() }
 func (b *bothRunner) Close() error {
 	b.cancel()
 	b.mu.Lock()
+	// waiting and arriving requests fail at once instead of reaching a
+	// side that is being killed
+	b.closed = true
+	b.schedule()
 	r := b.remote
 	b.remote = nil
 	b.mu.Unlock()
@@ -752,11 +962,21 @@ func (b *bothRunner) currentRemote() LlamaServer {
 	return b.remote
 }
 
+// MemorySize and VRAMByGPU count a worker side that is being started again
+// with its last known size, so the scheduler does not hand that memory to
+// another model while the side uploads and loads.
 func (b *bothRunner) MemorySize() (total, vram uint64) {
 	total, vram = b.local.MemorySize()
-	if r := b.currentRemote(); r != nil {
+	b.mu.Lock()
+	r := b.remote
+	pt, pv, _, pending := b.pendingRemote()
+	b.mu.Unlock()
+	switch {
+	case r != nil:
 		t, v := r.MemorySize()
 		total, vram = total+t, vram+v
+	case pending:
+		total, vram = total+pt, vram+pv
 	}
 	return total, vram
 }
@@ -764,10 +984,14 @@ func (b *bothRunner) MemorySize() (total, vram uint64) {
 func (b *bothRunner) VRAMByGPU(id ml.DeviceID) uint64 {
 	for _, g := range b.remoteGPUs {
 		if g.DeviceID == id {
-			if r := b.currentRemote(); r != nil {
+			b.mu.Lock()
+			r := b.remote
+			_, _, byGPU, _ := b.pendingRemote()
+			b.mu.Unlock()
+			if r != nil {
 				return r.VRAMByGPU(id)
 			}
-			return 0
+			return byGPU[id]
 		}
 	}
 	return b.local.VRAMByGPU(id)
@@ -783,7 +1007,7 @@ func (b *bothRunner) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo {
 
 func (b *bothRunner) Pid() int        { return b.local.Pid() }
 func (b *bothRunner) GetPort() int    { return b.local.GetPort() }
-func (b *bothRunner) HasExited() bool { return b.local.HasExited() }
+func (b *bothRunner) HasExited() bool { return sideEnded(b.local) }
 
 func (b *bothRunner) ContextLength() int {
 	n := b.local.ContextLength()

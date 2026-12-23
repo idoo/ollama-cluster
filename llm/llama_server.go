@@ -152,6 +152,7 @@ type llamaServerRunner struct {
 	baseURL            string                // when set, the address of llama-server instead of 127.0.0.1:port, for a runner not on this machine
 	remote             *cluster.RemoteRunner // the llama-server on a cluster worker; nil for a process on this machine
 	remoteRun          *remoteRun            // what follows the remote runner here: its log copy and lease renewals; nil for a local process
+	remoteStarting     remoteStart           // cancels the upload and start of a native runner that Close interrupts
 	cmd                *exec.Cmd
 	done               chan struct{}
 	doneErr            error
@@ -3006,7 +3007,9 @@ func (s *llamaServerRunner) Close() error {
 
 func (s *llamaServerRunner) stopProcess() error {
 	// The worker frees a native runner's devices itself; there are no RPC
-	// slots of this machine to release.
+	// slots of this machine to release. One still uploading or starting is
+	// interrupted.
+	s.cancelRemoteStart()
 	if s.remote != nil {
 		s.stopRemote()
 		return nil
