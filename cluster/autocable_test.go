@@ -3,6 +3,7 @@ package cluster
 import (
 	"context"
 	"errors"
+	"maps"
 	"net"
 	"path/filepath"
 	"slices"
@@ -59,7 +60,7 @@ func ips(addrs ...string) func(string) ([]net.IP, error) {
 	}
 }
 
-func TestParseWiFiDevices(t *testing.T) {
+func TestParseHardwarePorts(t *testing.T) {
 	out := `
 Hardware Port: Ethernet Adapter (en4)
 Device: en4
@@ -80,12 +81,51 @@ Ethernet Address: 36:1b:7a:c4:9c:40
 VLAN Configurations
 ===================
 `
-	got := parseWiFiDevices(out)
-	if len(got) != 1 || !got["en0"] {
-		t.Fatalf("got %v, want only en0", got)
+	got := parseHardwarePorts(out)
+	want := map[string]string{"en4": "Ethernet Adapter (en4)", "bridge0": "Thunderbolt Bridge", "en0": "Wi-Fi", "en1": "Thunderbolt 1"}
+	if !maps.Equal(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
 	}
-	if got := parseWiFiDevices(""); len(got) != 0 {
+	if got := parseHardwarePorts(""); len(got) != 0 {
 		t.Fatalf("got %v for no output, want nothing", got)
+	}
+}
+
+// A Thunderbolt cable is also a USB 2.0 link, and the worker answers on
+// both: models go over Thunderbolt whatever the order of the answers.
+func TestFindCablePrefersThunderbolt(t *testing.T) {
+	old := cableLink
+	t.Cleanup(func() { cableLink = old })
+	cableLink = func(addr string, locals []string) (string, bool) {
+		if addr == "169.254.37.168" {
+			return "169.254.244.173", true
+		}
+		return "169.254.99.71", false
+	}
+	local := []string{"169.254.99.71", "169.254.244.173"}
+	want := Route{Kind: RouteDirect, Addr: "169.254.37.168", LocalAddr: "169.254.244.173"}
+	for _, answer := range [][]string{
+		{"169.254.198.114", "169.254.37.168", "192.168.1.64"},
+		{"192.168.1.64", "169.254.37.168", "169.254.198.114"},
+	} {
+		fakeCable(t, &local, ips(answer...))
+		r, err := FindCable(t.Context(), cableWorker)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if *r != want {
+			t.Errorf("answers %v: got %+v, want %+v", answer, *r, want)
+		}
+	}
+
+	// the USB 2.0 link alone (a charging cable) is still a cable
+	fakeCable(t, &local, ips("192.168.1.64", "169.254.198.114"))
+	r, err := FindCable(t.Context(), cableWorker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (Route{Kind: RouteDirect, Addr: "169.254.198.114", LocalAddr: "169.254.99.71"}); *r != want {
+		t.Errorf("USB only: got %+v, want %+v", *r, want)
 	}
 }
 

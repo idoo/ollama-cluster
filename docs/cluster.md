@@ -78,8 +78,8 @@ The script builds Ollama with `ggml-rpc-server` (Metal, with Apple RDMA compiled
 
 ### The link
 
-- Thunderbolt or USB4 cable between two Macs: `ollama cluster add` sets it up, see [Two Macs and a USB-C cable](#two-macs-and-a-usb-c-cable). `networksetup -listallhardwareports` lists the ports as "Thunderbolt 1", "Thunderbolt 2", ... (`en1`, `en2`, ...) and "Thunderbolt Bridge" (`bridge0`). TCP over Thunderbolt works with the address on either; RDMA needs the address on the port `enX` itself, with the Thunderbolt Bridge inactive. The self-assigned `169.254.x.x` address of the Thunderbolt Bridge is not used there: `add` gives the cable fixed addresses.
-- Any other USB-C cable between two Macs: macOS makes it a USB network link by itself, with a self-assigned `169.254.x.x` address on both ends, and Thunderbolt reports nothing for it. One Mac becomes the USB host and gets a new interface (e.g. `en19`) that `networksetup -listallhardwareports` does not list; on the other Mac one of the ports named "Ethernet Adapter (enN)" becomes active. `ifconfig -v` prints `type: USB Ethernet` for both. `ollama cluster add` uses this link as the cable, see [Two Macs and a USB-C cable](#two-macs-and-a-usb-c-cable).
+- Thunderbolt or USB4 cable between two Macs: `ollama cluster add` sets it up, see [Two Macs and a USB-C cable](#two-macs-and-a-usb-c-cable). `networksetup -listallhardwareports` lists the ports as "Thunderbolt 1", "Thunderbolt 2", ... (`en1`, `en2`, ...) and "Thunderbolt Bridge" (`bridge0`). TCP over Thunderbolt works with the address on either; RDMA needs the address on the port `enX` itself, with the Thunderbolt Bridge inactive. Where `add` gives the cable fixed addresses, the self-assigned `169.254.x.x` address of the Thunderbolt Bridge is not used; a worker that is found by name on the cable is reached at that address.
+- Any other USB-C cable between two Macs: macOS makes it a USB network link by itself, with a self-assigned `169.254.x.x` address on both ends, and Thunderbolt reports nothing for it. One Mac becomes the USB host and gets a new interface (e.g. `en19`) that `networksetup -listallhardwareports` does not list; on the other Mac one of the ports named "Ethernet Adapter (enN)" becomes active. `ifconfig -v` prints `type: USB Ethernet` for both. `ollama cluster add` uses this link as the cable, see [Two Macs and a USB-C cable](#two-macs-and-a-usb-c-cable). A Thunderbolt cable carries this USB 2.0 link too, next to its Thunderbolt one, and the worker answers by name on both: models go over Thunderbolt.
 - RDMA over Thunderbolt needs macOS 26.2 or later and Thunderbolt 5 on both Macs, and `rdma_ctl enable` run once in Recovery on each. `ibv_devices` lists `rdma_enX`; `ibv_devinfo -d rdma_enX` must show `PORT_ACTIVE`. When both ends support it, the worker log shows `RDMA(Apple/UC) activated`; otherwise the connection stays on TCP. A Mac has at most 10 UC queue pairs. The "Ollama cluster" service that `add` creates sits on the Thunderbolt Bridge, so it gives TCP. For RDMA give the Thunderbolt port `enX` of each Mac a static address in one subnet yourself (System Settings > Network, or `networksetup -setmanual "Thunderbolt 1" 10.100.49.1 255.255.255.0`) and add the worker by that address; `add` then uses these addresses and creates no service.
 - Ethernet or Wi-Fi works with `--allow-lan`, only slower: as the only route when there is no cable, or as the fallback next to the cable.
 
@@ -114,7 +114,7 @@ What the cable changes for speed. Generation pays the network on every token, an
 `ollama cluster doctor` shows every route of the worker:
 
 - `cable 10.100.48.2, in use`: the cable is connected and models load over it;
-- `cable 169.254.190.5 (USB-C, self-assigned address), in use`: the worker was found on the USB-C cable at this address and models load over it;
+- `cable 169.254.190.5 (USB-C, self-assigned address), in use`: the worker was found on the USB-C cable at this address and models load over it; `(Thunderbolt, self-assigned address)` says that the link is the Thunderbolt one of a Thunderbolt cable;
 - `cable not connected, models go over the local network`: plug the cable in, the next model load takes it;
 - `cable 10.100.48.2, connected, worker does not answer`: this Mac has its cable address but the worker does not answer there; models go over the local network meanwhile, and `ollama cluster add` run again sets the worker up for the cable;
 - `local network 192.168.1.20, fallback`: the cable is in use and the local network is there for when it is not.
@@ -126,7 +126,7 @@ Limits of the USB-C cable with self-assigned addresses:
 - It needs Bonjour: the `.local` name of the worker must resolve on the main Mac.
 - Wi-Fi with a self-assigned address is never treated as a cable; only wired interfaces count.
 - The firewall rule on such a worker admits the whole range 169.254.0.0/16, because the address of the main Mac on the cable is not known in advance.
-- Which Mac becomes the USB host is decided when the cable is plugged in, and both ends get a self-assigned address either way. Tested so far with the main Mac as the USB host.
+- Which Mac becomes the USB host is decided when the cable is plugged in, and both ends get a self-assigned address either way. Both were run between two Macs. Only the USB host reads the speed of the link; the USB device sees what its own port carries, which is enough for `doctor` to name a USB 2.0 cable on either Mac.
 - Some Thunderbolt-only active cables carry no USB data; they work only between Thunderbolt ports.
 
 The Thunderbolt setup by hand, for those who prefer it. On this Mac:

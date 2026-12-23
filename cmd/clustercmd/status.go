@@ -504,7 +504,7 @@ func routeWords(kind string) string {
 func routeInUse(conf, used cluster.Worker) string {
 	words := routeWords(used.Kind)
 	if isCable(used.Kind) && (cluster.Route{Kind: used.Kind, Addr: used.Addr}).SelfAssigned() {
-		words = "cable (USB-C)"
+		words = "cable (" + cableKind(used.LocalAddr) + ")"
 	}
 	if used.Kind == cluster.RouteLAN && isCable(conf.Kind) {
 		words += ", cable not connected"
@@ -518,13 +518,23 @@ func routeInUse(conf, used cluster.Worker) string {
 func routeLabel(rt cluster.Route) string {
 	switch {
 	case isCable(rt.Kind) && rt.SelfAssigned():
-		return "cable " + rt.Addr + " (USB-C, self-assigned address)"
+		return "cable " + rt.Addr + " (" + cableKind(rt.LocalAddr) + ", self-assigned address)"
 	case isCable(rt.Kind):
 		return "cable " + rt.Addr
 	case rt.Kind == cluster.RouteLAN:
 		return "local network " + rt.Addr
 	}
 	return rt.Addr
+}
+
+// cableKind names the link of a cable with self-assigned addresses by the
+// address of this machine on it: a Thunderbolt cable is a Thunderbolt link
+// and a USB 2.0 one at once, any other USB-C cable a USB link only.
+func cableKind(local string) string {
+	if local != "" && cluster.ThunderboltAddr(local) {
+		return "Thunderbolt"
+	}
+	return "USB-C"
 }
 
 // checkRoutes is the routes of a worker as the server checked them: it
@@ -662,6 +672,50 @@ func usbMacLinkSpeed(out string) string {
 	return ""
 }
 
+// usbPortData is the registry of the ports of this Mac with what is plugged
+// into each; tests replace it.
+var usbPortData = func(ctx context.Context) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ioreg", "-rw0", "-c", "IOPort").Output()
+	return string(out), err
+}
+
+// usb2CableToHost reports whether the output of ioreg -rw0 -c IOPort has a
+// USB-C port that is connected to a USB host over USB 2.0 only. A Mac is a
+// USB device only towards another computer, so that is the cable to the
+// other Mac when this one became the USB device.
+func usb2CableToHost(out string) bool {
+	var own, host, connected, usb2, faster bool
+	found := func() bool { return host && connected && usb2 && !faster }
+	for _, line := range strings.Split(out, "\n") {
+		text := strings.TrimLeft(line, " |")
+		if name, ok := strings.CutPrefix(text, "+-o "); ok {
+			if found() {
+				return true
+			}
+			// the properties of the port itself come before its child nodes
+			own = strings.HasPrefix(name, "Port-USB-C@")
+			host, connected, usb2, faster = false, false, false, false
+			continue
+		}
+		key, value, ok := strings.Cut(text, " = ")
+		if !own || !ok {
+			continue
+		}
+		switch key {
+		case `"IOAccessoryUSBConnectString"`:
+			host = value == `"Host"`
+		case `"ConnectionActive"`:
+			connected = value == "Yes"
+		case `"TransportsActive"`:
+			usb2 = strings.Contains(value, `"USB2"`)
+			faster = strings.Contains(value, `"USB3"`) || strings.Contains(value, `"CIO"`)
+		}
+	}
+	return found()
+}
+
 // tensorOff lists the commands that turn off what asks for tensor
 // parallelism in the configuration: the default and the rules of single
 // models. Empty when nothing asks for it.
@@ -683,15 +737,21 @@ func tensorOff(c *cluster.Config) []string {
 	return cmds
 }
 
-// usbCableNote warns about a USB 2.0 cable to the other Mac. It is empty
-// when the speed is unknown: the Mac that became USB device does not see
-// it.
+// usbCableNote warns about a USB 2.0 cable to the other Mac. The Mac that
+// became USB host reads the speed of the other one; the one that became USB
+// device sees only what its own port carries. It is empty when neither
+// says USB 2.0.
 func usbCableNote(ctx context.Context) string {
 	if runtime.GOOS != "darwin" {
 		return ""
 	}
-	out, err := usbHostData(ctx)
-	if err != nil || usbMacLinkSpeed(out) != "480 Mb/s" {
+	usb2 := false
+	if out, err := usbHostData(ctx); err == nil && usbMacLinkSpeed(out) == "480 Mb/s" {
+		usb2 = true
+	} else if out, err := usbPortData(ctx); err == nil {
+		usb2 = usb2CableToHost(out)
+	}
+	if !usb2 {
 		return ""
 	}
 	return "USB 2.0 cable (480 Mb/s): a model loads onto the worker at about 40 MB/s and generates there at 25-35 tok/s at most; a USB 3, USB4 or Thunderbolt cable is faster"

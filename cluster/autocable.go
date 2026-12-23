@@ -73,16 +73,36 @@ func SelfAssignedAddrs() []string {
 var selfAssignedAddrs = SelfAssignedAddrs
 
 var (
-	wifiMu      sync.Mutex
-	wifiDevices map[string]bool // nil until networksetup answered
-	wifiAsked   time.Time
+	portsMu    sync.Mutex
+	portNames  map[string]string // device -> hardware port; nil until networksetup answered
+	portsAsked time.Time
 )
 
-// wireless reports a Wi-Fi interface. macOS names them in
-// `networksetup -listallhardwareports` (kept once it answered: the ports of
-// a machine do not change); Linux marks them in sysfs. While macOS does not
-// tell, every interface counts as wireless, so nothing is taken for a cable
-// by mistake; it is asked again every few seconds.
+// hardwarePort is the name macOS gives the hardware port of an interface in
+// `networksetup -listallhardwareports` ("Wi-Fi", "Thunderbolt Bridge"), ""
+// for an interface it does not list. The answer is kept: the ports of a
+// machine do not change. ok is false while macOS does not tell; it is asked
+// again every few seconds.
+func hardwarePort(name string) (port string, ok bool) {
+	portsMu.Lock()
+	defer portsMu.Unlock()
+	if portNames == nil {
+		if time.Since(portsAsked) < 10*time.Second {
+			return "", false
+		}
+		portsAsked = time.Now()
+		out, err := exec.Command("/usr/sbin/networksetup", "-listallhardwareports").Output()
+		if err != nil {
+			return "", false
+		}
+		portNames = parseHardwarePorts(string(out))
+	}
+	return portNames[name], true
+}
+
+// wireless reports a Wi-Fi interface. macOS names them among its hardware
+// ports; Linux marks them in sysfs. While macOS does not tell, every
+// interface counts as wireless, so nothing is taken for a cable by mistake.
 func wireless(name string) bool {
 	if runtime.GOOS != "darwin" {
 		for _, mark := range []string{"wireless", "phy80211"} {
@@ -92,37 +112,36 @@ func wireless(name string) bool {
 		}
 		return false
 	}
-	wifiMu.Lock()
-	defer wifiMu.Unlock()
-	if wifiDevices == nil {
-		if time.Since(wifiAsked) < 10*time.Second {
-			return true
-		}
-		wifiAsked = time.Now()
-		out, err := exec.Command("/usr/sbin/networksetup", "-listallhardwareports").Output()
-		if err != nil {
-			return true
-		}
-		wifiDevices = parseWiFiDevices(string(out))
-	}
-	return wifiDevices[name]
+	port, ok := hardwarePort(name)
+	return !ok || port == "Wi-Fi" || port == "AirPort"
 }
 
-// parseWiFiDevices returns the devices of the Wi-Fi hardware ports in the
+// thunderboltLink reports an interface that carries IP over Thunderbolt:
+// on macOS the Thunderbolt Bridge and the Thunderbolt ports, on Linux the
+// interfaces of thunderbolt-net.
+func thunderboltLink(name string) bool {
+	if runtime.GOOS != "darwin" {
+		return strings.HasPrefix(name, "thunderbolt")
+	}
+	port, _ := hardwarePort(name)
+	return strings.HasPrefix(port, "Thunderbolt")
+}
+
+// parseHardwarePorts returns the hardware port of every device in the
 // output of `networksetup -listallhardwareports`.
-func parseWiFiDevices(out string) map[string]bool {
-	devices := map[string]bool{}
-	wifi := false
+func parseHardwarePorts(out string) map[string]string {
+	ports := map[string]string{}
+	port := ""
 	sc := bufio.NewScanner(strings.NewReader(out))
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
-		if port, ok := strings.CutPrefix(line, "Hardware Port: "); ok {
-			wifi = port == "Wi-Fi" || port == "AirPort"
-		} else if dev, ok := strings.CutPrefix(line, "Device: "); ok && wifi {
-			devices[dev] = true
+		if p, ok := strings.CutPrefix(line, "Hardware Port: "); ok {
+			port = p
+		} else if dev, ok := strings.CutPrefix(line, "Device: "); ok && port != "" {
+			ports[dev] = port
 		}
 	}
-	return devices
+	return ports
 }
 
 // cableLookupTimeout bounds the lookup of a worker by name. On a plugged
@@ -229,21 +248,64 @@ func ForgetCable(w Worker) {
 }
 
 // lookupCable asks the resolver for host and returns its self-assigned
-// address as a route from this machine.
+// address as a route from this machine. A Thunderbolt cable is two links at
+// once, Thunderbolt and the USB 2.0 pair of the same cable, and the worker
+// answers with an address on each: the one reached over Thunderbolt is
+// taken, else the first.
 func lookupCable(ctx context.Context, host string, locals []string) (*Route, error) {
 	ctx, cancel := context.WithTimeout(ctx, cableLookupTimeout)
 	defer cancel()
 	ips, err := lookupIP(ctx, host)
+	var first *Route
 	for _, ip := range ips {
-		if ip.To4() != nil && ip.IsLinkLocalUnicast() {
-			addr := ip.String()
-			return &Route{Kind: RouteDirect, Addr: addr, LocalAddr: sourceFor(addr, locals)}, nil
+		if ip.To4() == nil || !ip.IsLinkLocalUnicast() {
+			continue
 		}
+		addr := ip.String()
+		local, thunderbolt := cableLink(addr, locals)
+		r := &Route{Kind: RouteDirect, Addr: addr, LocalAddr: local}
+		if thunderbolt {
+			return r, nil
+		}
+		if first == nil {
+			first = r
+		}
+	}
+	if first != nil {
+		return first, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("%s is not found on the cable (this machine has %s on it): %w", host, strings.Join(locals, ", "), err)
 	}
 	return nil, fmt.Errorf("%s has no address on the cable (this machine has %s on it)", host, strings.Join(locals, ", "))
+}
+
+// cableLink is the address of this machine on the cable that leads to addr
+// and whether that cable is a Thunderbolt link; tests replace it.
+var cableLink = func(addr string, locals []string) (local string, thunderbolt bool) {
+	local = sourceFor(addr, locals)
+	return local, ThunderboltAddr(local)
+}
+
+// ThunderboltAddr reports whether local, an address of this machine, is on
+// an interface that carries IP over Thunderbolt.
+func ThunderboltAddr(local string) bool {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return false
+	}
+	for _, iface := range ifaces {
+		ifAddrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range ifAddrs {
+			if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP.String() == local {
+				return thunderboltLink(iface.Name)
+			}
+		}
+	}
+	return false
 }
 
 // sourceFor is the address of this machine on the cable that leads to addr:

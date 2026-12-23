@@ -3,6 +3,7 @@ package clustercmd
 import (
 	"context"
 	"errors"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -244,12 +245,72 @@ func TestUSBMacLinkSpeed(t *testing.T) {
 	}
 }
 
-func TestUSBCableNoteNeedsTheSpeed(t *testing.T) {
-	old := usbHostData
-	t.Cleanup(func() { usbHostData = old })
-	usbHostData = func(context.Context) (string, error) { return "", errors.New("no system_profiler") }
+func TestUSB2CableToHost(t *testing.T) {
+	// ioreg -rw0 -c IOPort of a Mac that became the USB device
+	port := func(connect, active string) string {
+		return `+-o Port-HDMI@1  <class AppleHDMIPortController, id 0x100000a55, registered>
+  | {
+  |   "ConnectionActive" = No
+  |   "TransportsActive" = ()
+  | }
+  |
++-o Port-USB-C@1  <class AppleTCControllerType10, id 0x100000532, registered>
+  | {
+  |   "TransportsProvisioned" = ("CC","USB2")
+  |   "IOAccessoryUSBConnectString" = "` + connect + `"
+  |   "ConnectionActive" = Yes
+  |   "TransportsActive" = ` + active + `
+  | }
+  |
+  +-o USB2  <class IOPortTransportStateUSB2, id 0x1001ce074, registered>
+  |   {
+  |     "TransportsActive" = ("CC","USB2","USB3")
+  |   }
+  |
++-o Port-USB-C@3  <class AppleTCControllerType10, id 0x100000616, registered>
+    {
+      "IOAccessoryUSBConnectString" = "None"
+      "ConnectionActive" = Yes
+      "TransportsActive" = ("CC")
+    }
+`
+	}
+	tests := []struct {
+		name, out string
+		want      bool
+	}{
+		{"USB 2.0 cable to the other Mac", port("Host", `("CC","USB2")`), true},
+		{"USB 3 cable", port("Host", `("CC","USB2","USB3")`), false},
+		{"Thunderbolt cable", port("Host", `("CC","CIO")`), false},
+		{"a USB 2.0 device plugged into this Mac", port("Device", `("CC","USB2")`), false},
+		{"charger only", port("None", `("CC")`), false},
+		{"empty", "", false},
+	}
+	for _, tt := range tests {
+		if got := usb2CableToHost(tt.out); got != tt.want {
+			t.Errorf("%s: got %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestUSBCableNote(t *testing.T) {
+	oldHost, oldPort := usbHostData, usbPortData
+	t.Cleanup(func() { usbHostData, usbPortData = oldHost, oldPort })
+	fail := func(context.Context) (string, error) { return "", errors.New("no such command") }
+	usbHostData, usbPortData = fail, fail
 	if got := usbCableNote(context.Background()); got != "" {
-		t.Errorf("failed command: %q", got)
+		t.Errorf("failed commands: %q", got)
+	}
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	// the USB device side: the host tree has no other Mac, the port says USB 2.0
+	usbHostData = func(context.Context) (string, error) { return "USB:\n", nil }
+	usbPortData = func(context.Context) (string, error) {
+		return "+-o Port-USB-C@1  <class AppleTCControllerType10>\n  {\n    \"IOAccessoryUSBConnectString\" = \"Host\"\n    \"ConnectionActive\" = Yes\n    \"TransportsActive\" = (\"CC\",\"USB2\")\n  }\n", nil
+	}
+	if got := usbCableNote(context.Background()); !strings.HasPrefix(got, "USB 2.0 cable") {
+		t.Errorf("USB device side: %q", got)
 	}
 }
 
