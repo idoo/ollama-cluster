@@ -209,8 +209,12 @@ func newWorker(opts Options) *Worker {
 		runners:   map[string]*runner{},
 		runLlama:  runLlamaServer,
 		// no response timeout: a generation streams as long as it takes;
-		// no compression, so the bytes of llama-server pass as they are
-		runnerTransport: &http.Transport{DisableCompression: true, MaxIdleConnsPerHost: 16, IdleConnTimeout: 90 * time.Second},
+		// no compression, so the bytes of llama-server pass as they are.
+		// A new connection per request, as the main Ollama uses towards its
+		// own llama-server: llama-server closes a connection that sat idle,
+		// and a request sent into it just then failed with "EOF" or "server
+		// closed idle connection" (5 of 96 requests queued at once).
+		runnerTransport: &http.Transport{DisableCompression: true, DisableKeepAlives: true},
 		procCommand:     processCommand,
 		llamaExe:        func() (string, error) { return llm.FindLlamaCppBinary("llama-server") },
 		killProc:        killProcess,
