@@ -8,7 +8,7 @@
 
 A fork of [Ollama](https://github.com/ollama/ollama) that adds `ollama cluster`: one Ollama uses the GPU memory of a second machine through the llama.cpp RPC backend, keeps one address and the same API, and splits only the models that do not fit on the first machine. It also keeps GGUF models from Hugging Face as plain repository copies, moves rarely used models to another disk (`ollama cluster mv`), shows models and load with `ollama cluster ls` / `ps`, lets you choose where models go (`ollama cluster policy`), and serves a live page at `http://<host>:11434/cluster`. Full description: [docs/cluster.md](docs/cluster.md).
 
-This repository is a fork of [shadoq/ollama-cluster](https://github.com/shadoq/ollama-cluster), which made `ollama cluster` for two NVIDIA DGX Spark (ASUS Ascent GX10) connected with a direct 200 Gb/s cable. It is based on that project as of 2026-11-22; later changes there are not merged yet. Added here:
+This repository is a fork of [shadoq/ollama-cluster](https://github.com/shadoq/ollama-cluster), which made `ollama cluster` for two NVIDIA DGX Spark (ASUS Ascent GX10) connected with a direct 200 Gb/s cable. It is based on that project as of 2026-11-21; later changes there are not merged yet. Added here:
 
 - Macs with Apple Silicon and Linux with any GPU backend, also as a mixed pair;
 - any USB-C or Thunderbolt cable between two Macs as the link, with the local network as a second route;
@@ -17,7 +17,7 @@ This repository is a fork of [shadoq/ollama-cluster](https://github.com/shadoq/o
 - `ollama cluster llama`, a stand-in for programs that start `llama-server` themselves;
 - experimental: the rule `both`, one model on both machines with the requests shared between them.
 
-The build is Ollama 0.40.4 plus upstream changes up to 2026-10-17, with llama.cpp b11669.
+The code follows upstream Ollama `main` up to 2026-11-20, with llama.cpp b12257.
 
 Platforms: Linux with CUDA, ROCm, Vulkan or the CPU only (Docker image or native service), macOS on Apple Silicon (Metal, native LaunchAgent, Thunderbolt, USB4 or any other USB-C cable or LAN link, RDMA over Thunderbolt 5), and mixed pairs such as a Mac with a Linux worker ([Macs](docs/cluster.md#macs), [mixed pairs](docs/cluster.md#mixed-pairs-and-other-linux-machines)). Windows builds but is not a cluster target.
 
