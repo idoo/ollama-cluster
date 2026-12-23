@@ -8,17 +8,56 @@
 
 A fork of [Ollama](https://github.com/ollama/ollama) that adds `ollama cluster`: one Ollama uses the GPU memory of a second machine through the llama.cpp RPC backend, keeps one address and the same API, and splits only the models that do not fit on the first machine. It also keeps GGUF models from Hugging Face as plain repository copies, moves rarely used models to another disk (`ollama cluster mv`), shows models and load with `ollama cluster ls` / `ps`, lets you choose where models go (`ollama cluster policy`), and serves a live page at `http://<host>:11434/cluster`. Full description: [docs/cluster.md](docs/cluster.md).
 
-Built and tested on two NVIDIA DGX Spark (ASUS Ascent GX10) connected with a direct 200 Gb/s cable. The fork follows upstream `main`; the current build is Ollama 0.40.4 plus upstream changes up to 2026-10-17, with llama.cpp b11669.
+This repository is a fork of [shadoq/ollama-cluster](https://github.com/shadoq/ollama-cluster), which made `ollama cluster` for two NVIDIA DGX Spark (ASUS Ascent GX10) connected with a direct 200 Gb/s cable. It is based on that project as of 2026-11-22; later changes there are not merged yet. Added here:
+
+- Macs with Apple Silicon and Linux with any GPU backend, also as a mixed pair;
+- any USB-C or Thunderbolt cable between two Macs as the link, with the local network as a second route;
+- a model that goes to the worker as a whole runs there in a `llama-server` of its own, so only text crosses the cable;
+- models go to the faster machine, by measured speed;
+- `ollama cluster llama`, a stand-in for programs that start `llama-server` themselves;
+- experimental: the rule `both`, one model on both machines with the requests shared between them.
+
+The build is Ollama 0.40.4 plus upstream changes up to 2026-10-17, with llama.cpp b11669.
 
 Platforms: Linux with CUDA, ROCm, Vulkan or the CPU only (Docker image or native service), macOS on Apple Silicon (Metal, native LaunchAgent, Thunderbolt, USB4 or any other USB-C cable or LAN link, RDMA over Thunderbolt 5), and mixed pairs such as a Mac with a Linux worker ([Macs](docs/cluster.md#macs), [mixed pairs](docs/cluster.md#mixed-pairs-and-other-linux-machines)). Windows builds but is not a cluster target.
 
 Two Macs need no network setup with any USB-C cable between them: `ollama cluster add user@other-mac.local` uses the cable as it is; a Thunderbolt 3/4/5 or USB4 cable is faster and gets fixed addresses on both Macs, a USB 2.0 charging cable gives 480 Mb/s. With `--allow-lan` the local network is kept as a second route, so models load over the cable while it is plugged in and over Wi-Fi or Ethernet while it is not ([Two Macs and a USB-C cable](docs/cluster.md#two-macs-and-a-usb-c-cable)).
 
-> **Note:** the "Download" section further down is the upstream Ollama README. Those installers and the `ollama/ollama` Docker image install the official Ollama, **without** the cluster. To get `ollama cluster`, build the image from this repository as below.
+> **Note:** the "Download" section further down is the upstream Ollama README. Those installers and the `ollama/ollama` Docker image install the official Ollama, **without** the cluster. To get `ollama cluster`, build it from this repository as below.
 
-### Quick start
+### Quick start: two Macs
 
-On a DGX Spark with the CUDA 13 toolkit, cmake, Go and `libibverbs-dev`, from the `cluster` branch:
+With Xcode's command line tools, cmake and Go, on the Mac you work on; Remote Login turned on on the other Mac, and a cable between them:
+
+```sh
+scripts/build_cluster_darwin.sh                 # -> dist/ollama-cluster-darwin-arm64/
+cd dist/ollama-cluster-darwin-arm64
+bin/ollama serve                                # in a window of its own
+bin/ollama cluster init                         # checks only, changes nothing
+bin/ollama cluster add user@other-mac.local
+```
+
+Without a Developer ID signature (`CODESIGN_IDENTITY`, see the script) macOS may ask on the other Mac's screen to allow the worker's incoming connections. A Mac without Remote Login can be a worker too: [A worker without SSH](docs/cluster.md#a-worker-without-ssh). The RPC server and the worker's status port have no authentication, so keep them on the cable or on a network you trust ([Known limits](docs/cluster.md#known-limits)).
+
+### Two Macs, measured
+
+`llama3.1:8b`, one request, an M1 Max (64 GB, busy with other work) as the first machine and an M5 Max as the worker, a Thunderbolt 4 cable without RDMA:
+
+| How it runs | Generation |
+|---|---:|
+| the M1 Max alone | 30-31 tok/s |
+| split by layers through llama.cpp RPC | 15.6-23.3 tok/s |
+| tensor parallel through llama.cpp RPC | 1.4-1.9 tok/s |
+| the whole model on the M5 Max, driven through llama.cpp RPC | 31.6-51.9 tok/s |
+| the whole model on the M5 Max in a `llama-server` of its own (the default here) | 91.8-92.2 tok/s |
+
+RPC is still what splits a model that fits on neither machine. For a model that fits on one of them the second machine does not make a single request faster; this fork picks the faster machine and keeps RPC out of the way.
+
+Experimental: with the rule `both` (`ollama cluster policy model <name> both`) the same pair answered 32 parallel callers of `llama3.2:1b` at 1798-2012 tok/s in total, against 1575-1621 on the M5 Max alone and 449 on the M1 Max alone. It has been measured on this one pair of Macs only. `ollama cluster llama --where both` is not proven between two machines yet. [How it works and all measurements](docs/cluster.md#the-same-model-on-both-machines).
+
+### Quick start: two DGX Spark
+
+On a DGX Spark with the CUDA 13 toolkit, cmake, Go and `libibverbs-dev`:
 
 ```sh
 VERSION=0.40.4-cluster scripts/build_cluster_image.sh      # -> ollama-cluster:0.40.4-cluster
@@ -30,7 +69,7 @@ ollama cluster add user@10.100.48.2 --image ollama-cluster:0.40.4-cluster
 
 Requirements, what `add` changes, and how to undo it (`ollama cluster remove`): [docs/cluster.md](docs/cluster.md#requirements).
 
-### Measured
+### Two DGX Spark, measured
 
 Two NVIDIA DGX Spark (ASUS Ascent GX10, 128 GB unified memory each) connected with a 200 Gb/s direct cable, measured on Ollama 0.40.4-cluster with llama.cpp b11669 (2026-10-18), `ollama cluster bench` with context 32768: tg128 generation, warm, mean of 3 runs; "load" is the cold start. "Split" forces the split across both machines, "worker only" puts the whole model on the second machine. The 397B row is from Ollama 0.40.3-cluster (llama.cpp b11351, 256 generated tokens); its files were removed from the machines before the later run.
 

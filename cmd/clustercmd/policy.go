@@ -209,7 +209,7 @@ func printPolicy(c *cluster.Config) {
 }
 
 // bothText says what the rule both gives, and what it does not.
-const bothText = "the whole model on both machines at once; requests that arrive together are shared between them, so several requests finish sooner than on one machine; one request alone is not faster"
+const bothText = "experimental: the whole model on both machines at once; requests that arrive together are shared between them, so several requests finish sooner than on one machine; one request alone is not faster"
 
 func placementText(p string) string {
 	switch p {

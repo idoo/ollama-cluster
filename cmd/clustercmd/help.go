@@ -307,7 +307,7 @@ Rules for single models win over the policy and over tensor parallelism:
   split   across this machine and the worker, by layers
   worker  as worker-first, for this model
   tensor  tensor parallel across both machines, for this model
-  both    the whole model on both machines at once; requests that arrive
+  both    experimental: the whole model on both machines at once; requests that arrive
           together are shared between them, so several requests finish
           sooner than on one machine; one request alone is not faster.
           It needs one worker with a native runner and room for the whole
@@ -529,7 +529,8 @@ OLLAMA_CLUSTER_WHERE). Flags that only concern the machine running the model
 does not take keeps the server here. SIGTERM stops the server on the worker
 and exits 0.
 
---where both runs the server on this machine and on the worker at once:
+--where both (experimental, not yet proven between two machines) runs the
+server on this machine and on the worker at once:
 requests start on the faster machine alone, and the other one gets a share
 of them when the total of the real answers is higher with it; adapter scales
 and slot erasing go to both. It helps a caller that sends more requests at

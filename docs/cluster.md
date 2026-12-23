@@ -110,7 +110,7 @@ This records both routes. Each model load takes the cable while it is plugged in
 
 Adding without the cable: with `--allow-lan`, `add` prepares the cable too (the Thunderbolt addresses when both Macs have the port, and the search for a USB-C cable), and the cable is used from the first model load after it is plugged in. Without `--allow-lan`, `add` stops and asks for the cable.
 
-What the cable changes for speed. Generation pays the network on every token, and the cable takes most of that away: between an M1 Max MacBook Pro and an M5 Max MacBook Pro, ping over a USB 2.0 charging cable took 0.67 ms on average (0.90 ms at most), against 26.9 ms on average (208 ms at most) over Wi-Fi, and a model on the worker generated about three times faster over the cable than over Wi-Fi ([measured](#measured-between-two-macs-over-a-usb-c-cable)). A USB 2.0 cable (480 Mb/s) is still the limit of that route: a model loads onto the worker at about 40 MB/s (4.9 GB in 2 minutes) and generates there at 25-35 tok/s at most, whatever the worker reaches alone. A USB 3, Thunderbolt 3/4/5 or USB4 cable has many times the bandwidth; it has not been measured between Macs here.
+What the cable changes for speed. Generation pays the network on every token, and the cable takes most of that away: between an M1 Max MacBook Pro and an M5 Max MacBook Pro, ping over a USB 2.0 charging cable took 0.67 ms on average (0.90 ms at most), against 26.9 ms on average (208 ms at most) over Wi-Fi, and a model on the worker generated about three times faster over the cable than over Wi-Fi ([measured](#measured-between-two-macs-over-a-usb-c-cable)). A USB 2.0 cable (480 Mb/s) is still the limit of that route: a model loads onto the worker at about 40 MB/s (4.9 GB in 2 minutes) and generates there at 25-35 tok/s at most, whatever the worker reaches alone. A Thunderbolt cable loads the same model in 13 s ([measured](#measured-between-two-macs-over-a-thunderbolt-cable)); USB 3 cables have not been measured between Macs here.
 
 `ollama cluster doctor` shows every route of the worker:
 
@@ -341,7 +341,7 @@ Linux backends: CUDA (NVIDIA, `nvidia-smi`), ROCm (AMD, `amd-smi` or `rocm-smi`)
 | `ollama cluster doctor [--fix]` | checks the container, locations, model links, worker, transport, firewall and the fallbacks of the last 24 h; `--fix` relinks models to the best copy |
 | `ollama cluster mv <model>... <location\|store>` | moves the files of rarely used models to another location and leaves links, so they free the fast disk and keep working; `store` brings them back ([Move models to another disk](#move-models-to-another-disk)) |
 | `ollama cluster bench <model>` | load time and the two llama-bench tests, pp512 (prompt processing) and tg128 (generation), on this machine alone, split, on the worker first and with tensor parallelism, cold and warm (warm: mean ± standard deviation of 3 runs); a model that cannot fit here alone is not tried here. `--only here,worker` compares the two machines and saves the result for the policy `auto` ([Where models go](#where-models-go)) |
-| `ollama cluster llama -- <llama-server arguments>` | stands in for llama.cpp's server for a program that starts the server itself: the server runs on the faster machine, or with `--where both` on both at once, and answers on the local port ([Programs that start llama-server themselves](#programs-that-start-llama-server-themselves)) |
+| `ollama cluster llama -- <llama-server arguments>` | stands in for llama.cpp's server for a program that starts the server itself: the server runs on the faster machine, or with `--where both` (experimental) on both at once, and answers on the local port ([Programs that start llama-server themselves](#programs-that-start-llama-server-themselves)) |
 | `ollama cluster upgrade [--image ...]` | after an update: recreates Ollama when its image tag points to a newer build and brings the workers to the same image; other settings (also the context limit) stay as they are |
 | `ollama cluster remove` | removes the worker, takes it out of the configuration and recreates the Ollama container exactly as it was before `add` |
 
@@ -442,6 +442,8 @@ A real run of such a tool, the same one twice: an evaluation of a 1.2B model wit
 
 #### Both machines at once
 
+> **Experimental.** Its tests use simulated servers. It has not been shown yet that it is faster between two real machines; two earlier versions were slower than the faster machine alone. Without `--where both` nothing of this section applies.
+
 `--where both` (or `OLLAMA_CLUSTER_WHERE=both`; `--install <path> --where both` writes a script that passes it) runs the caller's server twice with the same arguments: on the worker as above, and on this machine with the llama-server of this package on a private port. The stand-in answers on the caller's address and hands out the requests:
 
 - Before `/health` says ok, the stand-in measures both machines at the same time with 1, 2, 4, ... short requests at once up to the `-np` slots and prints one line per machine, e.g. `this machine generates A / B / C tok/s in total with 1 / 2 / 4 requests at once`. These lines only inform and name the faster machine; a machine whose measurement fails is handled like one whose server did not start.
@@ -454,6 +456,8 @@ Both machines must run the same llama.cpp build (the worker's status says which)
 It helps only a caller that sends more requests at once than the faster machine can use: with a few at once the faster machine is best alone and gets them all. How many that is depends on the model and on the answers: with a 1.2B model and long answers an M5 Max did 1104 tok/s in total with 16 at once and 1645 with 32, so a caller with 8 or with 32 at once gains nothing from a second machine.
 
 ### The same model on both machines
+
+> **Experimental.** Measured on one pair of Macs. It is off unless you turn it on for a model.
 
 The rule `both` (`ollama cluster policy model <name> both`, or `"cluster_both": true` in the options of a request) loads the whole model twice: on this machine and, as a runner of its own, on the worker. Each side has the slots of `OLLAMA_NUM_PARALLEL`, so twice as many requests run at once.
 

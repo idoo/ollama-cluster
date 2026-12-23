@@ -679,7 +679,7 @@ func (b *bothState) afterWorker(ctx context.Context, err error) error {
 
 // bothLine is the line on stderr that says where it runs.
 func bothLine(label string) string {
-	return "running on this machine and on the cluster worker " + label + ": --where both; each request goes where it adds most to the total speed"
+	return "running on this machine and on the cluster worker " + label + ": --where both (experimental); requests start on the faster machine, the other one gets a share when the total is higher with it"
 }
 
 // startBoth starts the server here next to the worker's; nil and the
