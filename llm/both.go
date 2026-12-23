@@ -107,7 +107,24 @@ type bothRunner struct {
 	overdue *time.Timer // runs schedule when a run passes its estimated finish
 	hedge   bool        // second runs on; tests of the hand-out rule alone turn them off
 	backlog [2]float64  // uncached prompt tokens of runs without output yet, per side
-	closed  bool        // Close ran: every request fails at once
+
+	// Sustained demand: a time-weighted moving average of the requests in
+	// the composite (waiting and running, second runs not counted). Once it
+	// reaches 1.1 × N, more callers keep coming than the better side has
+	// slots, and the other side takes waiting requests without the
+	// one-request comparison (see assignWaiting); below N it ends.
+	demandAvg   float64
+	demandCount float64   // the count since demandAt
+	demandAt    time.Time // last update; zero before the first
+	sustained   bool
+	now         func() time.Time // the clock of the average and of second runs; tests replace it
+	// freeSince is per side when it last stopped being full; zero while
+	// full. Under sustained demand a second run takes only a slot that has
+	// stayed free for bothSecondGrace.
+	freeSince [2]time.Time
+	overdueAt time.Time                      // when the overdue timer fires; zero when not armed
+	launch    func(req *bothReq, r *bothRun) // starts a second run; nil: its own goroutine (tests replace it)
+	closed    bool                           // Close ran: every request fails at once
 
 	// remoteFits reports whether the worker has the free memory for a new
 	// worker side of vram bytes; nil (tests) is always yes.
@@ -157,6 +174,10 @@ const (
 	bothPaceMin      = 8
 	bothPaceTime     = 500 * time.Millisecond
 	bothSecondFactor = 0.75
+	// bothSecondGrace is how long a slot stays free under sustained demand
+	// before a second run may take it: longer than a caller takes to ask
+	// again after its answer, short against a request.
+	bothSecondGrace = 250 * time.Millisecond
 )
 
 // bothRecordSpeeds stores the speeds measured at a load; tests replace it.
@@ -271,6 +292,7 @@ func newBothRunner(local, remote LlamaServer, localGPUs, remoteGPUs []ml.DeviceI
 		retryDelay:  bothRetryFirst,
 		wake:        make(chan struct{}, 1),
 		hedge:       true,
+		now:         time.Now,
 	}
 }
 
@@ -937,6 +959,7 @@ func (b *bothRunner) schedule() {
 		fail(errBothUnloaded)
 		return
 	}
+	b.updateDemand()
 	localUp := !sideEnded(b.local)
 	remoteUp := b.remote != nil
 	up := [2]bool{localUp, remoteUp}
@@ -954,7 +977,7 @@ func (b *bothRunner) schedule() {
 			b.queue = slices.Delete(b.queue, i, i+1)
 			w.ch <- bothAssignment{side: -1, err: errBothNoSide}
 		case b.room(w.pin):
-			if b.inflight[w.pin] >= b.parallel && !b.preemptSecond(w.pin, w.arrived) {
+			if b.inflight[w.pin] >= b.parallel && !b.preemptSecond(w.pin, b.preemptAge(w.arrived)) {
 				i++
 				continue
 			}
@@ -964,10 +987,13 @@ func (b *bothRunner) schedule() {
 			i++
 		}
 	}
-	if b.hedge {
+	b.markFree()
+	if b.hedge && !b.sustained {
 		// A free slot serves the older of the oldest waiting request and the
 		// oldest run that qualifies for a second run, in the order a single
-		// fast machine would have served them.
+		// fast machine would have served them. Under sustained demand the
+		// waiting requests come first: a second run there would take the
+		// slot of the caller who asks again in a moment.
 		var oldest time.Time
 		for _, w := range b.queue {
 			if w.pin < 0 {
@@ -983,6 +1009,31 @@ func (b *bothRunner) schedule() {
 	if b.hedge {
 		b.startSeconds(up, time.Time{})
 	}
+	b.markFree()
+}
+
+// markFree keeps per side when it last stopped being full. Called with b.mu
+// held.
+func (b *bothRunner) markFree() {
+	for side := range b.freeSince {
+		switch {
+		case b.inflight[side] >= b.parallel:
+			b.freeSince[side] = time.Time{}
+		case b.freeSince[side].IsZero():
+			b.freeSince[side] = b.now()
+		}
+	}
+}
+
+// preemptAge is the age a waiting request needs to take a second run's
+// slot: younger than the request of that second run, except under
+// sustained demand, where every waiting request comes first. Called with
+// b.mu held.
+func (b *bothRunner) preemptAge(arrived time.Time) time.Time {
+	if b.sustained {
+		return time.Time{}
+	}
+	return arrived
 }
 
 // room reports whether a side has a slot for a waiting request: a slot that
@@ -1010,7 +1061,7 @@ func (b *bothRunner) assignWaiting(localUp, remoteUp bool) {
 	// nothing and reports false
 	take := func(i, side int, why string, args ...any) bool {
 		w := b.queue[i]
-		if b.inflight[side] >= b.parallel && !b.preemptSecond(side, w.arrived) {
+		if b.inflight[side] >= b.parallel && !b.preemptSecond(side, b.preemptAge(w.arrived)) {
 			return false
 		}
 		b.queue = slices.Delete(b.queue, i, i+1)
@@ -1079,6 +1130,26 @@ func (b *bothRunner) assignWaiting(localUp, remoteUp bool) {
 			}
 			continue
 		}
+		if b.room(other) && b.sustained {
+			// Under sustained demand the request that moves is slower, but
+			// everyone behind it is faster: the other side takes the last
+			// waiting request whose prompt is not cached better on the
+			// better side, so conversations stay where their context is.
+			moved := false
+			for k := len(idx) - 1; k >= 0; k-- {
+				w := b.queue[idx[k]]
+				if b.cachedBytes(better, w.prompt) <= b.cachedBytes(other, w.prompt) {
+					if !take(idx[k], other, "tail, sustained demand", "average", b.demandAvg) {
+						return
+					}
+					moved = true
+					break
+				}
+			}
+			if moved {
+				continue
+			}
+		}
 		if b.room(other) {
 			// The tail on the other side now against waiting for a slot on
 			// the better one: p requests ahead take p/N rounds there, what
@@ -1111,6 +1182,53 @@ func (b *bothRunner) assignWaiting(localUp, remoteUp bool) {
 	}
 }
 
+// demandCountNow is the number of requests in the composite: waiting, and
+// running on either side as first runs. Called with b.mu held.
+func (b *bothRunner) demandCountNow() float64 {
+	running := b.inflight[bothLocal] + b.inflight[bothRemote] - len(b.seconds[bothLocal]) - len(b.seconds[bothRemote])
+	return float64(len(b.queue) + max(running, 0))
+}
+
+// updateDemand folds the time since the last update, spent at the count of
+// then, into the average, and takes the count of now for the next one. The
+// time constant is two rounds of the better side (an average answer at its
+// full-slot speed), 2 s to 60 s. Called with b.mu held at every arrival, end
+// and departure from the queue.
+func (b *bothRunner) updateDemand() {
+	now := b.now()
+	if !b.demandAt.IsZero() {
+		tau := 2 * time.Second
+		if speed := max(b.loadedSpeedIfMeasured(bothLocal), b.loadedSpeedIfMeasured(bothRemote)); speed > 0 {
+			round := b.output(nil) / speed
+			tau = time.Duration(min(max(2*round, 2), 60) * float64(time.Second))
+		}
+		if dt := now.Sub(b.demandAt); dt > 0 {
+			w := 1 - math.Exp(-dt.Seconds()/tau.Seconds())
+			b.demandAvg += (b.demandCount - b.demandAvg) * w
+		}
+	}
+	b.demandAt = now
+	b.demandCount = b.demandCountNow()
+	n := float64(b.parallel)
+	switch {
+	case !b.sustained && b.demandAvg >= 1.1*n:
+		b.sustained = true
+		slog.Info(fmt.Sprintf("model on both machines: more requests keep coming than the faster machine has slots (%.1f on average, %d slots); the other machine now takes waiting requests too", b.demandAvg, b.parallel))
+	case b.sustained && b.demandAvg < n:
+		b.sustained = false
+		slog.Info(fmt.Sprintf("model on both machines: demand has fallen (%.1f on average, %d slots); the other machine takes only requests it finishes sooner", b.demandAvg, b.parallel))
+	}
+}
+
+// loadedSpeedIfMeasured is a side's full-slot speed, 0 without a speed.
+// Called with b.mu held.
+func (b *bothRunner) loadedSpeedIfMeasured(side int) float64 {
+	if !b.measured(side) {
+		return 0
+	}
+	return b.loadedSpeed(side)
+}
+
 // wait queues a request, at the head when it comes back from a side that
 // is gone and pinned to a side when pin is not -1, and returns the side it
 // is given. A request whose context ends while it waits leaves the queue
@@ -1137,6 +1255,8 @@ func (b *bothRunner) wait(ctx context.Context, head bool, pin int, prompt string
 	b.mu.Lock()
 	if i := slices.Index(b.queue, w); i >= 0 {
 		b.queue = slices.Delete(b.queue, i, i+1)
+		// it leaves the demand with the queue
+		b.updateDemand()
 		b.mu.Unlock()
 		return bothAssignment{}, ctx.Err()
 	}
@@ -1396,16 +1516,31 @@ func (b *bothRunner) reqOf(run *bothRun) *bothReq {
 // the earliest moment a held back run may qualify. Called with b.mu held.
 func (b *bothRunner) startSeconds(up [2]bool, olderThan time.Time) {
 	var due time.Time
+	later := func(t time.Time) {
+		if !t.IsZero() && (due.IsZero() || t.Before(due)) {
+			due = t
+		}
+	}
 	for _, y := range [2]int{bothRemote, bothLocal} {
 		if !up[y] {
 			continue
 		}
+		// Under sustained demand a slot goes to a second run only once it
+		// has stayed free for the grace time: in a flow the caller just
+		// answered asks again within milliseconds and gets it; when the flow
+		// stops the slots stay free and the stragglers are started again.
+		if b.sustained && b.inflight[y] < b.parallel {
+			if open := b.freeSince[y].Add(bothSecondGrace); b.freeSince[y].IsZero() || b.now().Before(open) {
+				if !b.freeSince[y].IsZero() {
+					later(open)
+				}
+				continue
+			}
+		}
 		x := 1 - y
 		for b.inflight[y] < b.parallel {
 			req, next := b.secondCandidate(x, y)
-			if !next.IsZero() && (due.IsZero() || next.Before(due)) {
-				due = next
-			}
+			later(next)
 			if req == nil || (!olderThan.IsZero() && !req.arrived.Before(olderThan)) {
 				break
 			}
@@ -1425,10 +1560,13 @@ func (b *bothRunner) setOverdueTimer(due time.Time) {
 		b.overdue.Stop()
 		b.overdue = nil
 	}
-	if due.IsZero() || b.closed {
+	b.overdueAt = due
+	if due.IsZero() || b.closed || b.launch != nil {
+		// a test that starts runs itself also fires the timer itself, at
+		// overdueAt on its clock
 		return
 	}
-	b.overdue = time.AfterFunc(max(time.Until(due), 0)+time.Millisecond, func() {
+	b.overdue = time.AfterFunc(max(due.Sub(b.now()), 0)+time.Millisecond, func() {
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		b.schedule()
@@ -1451,7 +1589,7 @@ func (b *bothRunner) secondCandidate(x, y int) (req *bothReq, next time.Time) {
 	if !b.measured(y) {
 		return nil, time.Time{}
 	}
-	now := time.Now()
+	now := b.now()
 	later := func(t time.Time) {
 		if next.IsZero() || t.Before(next) {
 			next = t
@@ -1544,6 +1682,10 @@ func (b *bothRunner) startSecond(req *bothReq, side int) {
 	b.seconds[side] = append(b.seconds[side], run)
 	b.hedges.started++
 	slog.Debug("model on both machines: second run started", "side", bothSideNames[side])
+	if b.launch != nil {
+		b.launch(req, run)
+		return
+	}
 	go b.runOne(req, run)
 }
 
@@ -1756,7 +1898,7 @@ func (b *bothRunner) dispatch(ctx context.Context, prompt string, numPredict int
 	pin := -1
 	requeue := false
 	// its age decides between it and second runs, across retries
-	arrived := time.Now()
+	arrived := b.now()
 	for attempt := 0; ; attempt++ {
 		a, err := b.wait(ctx, attempt > 0 || requeue, pin, prompt, numPredict, arrived)
 		if err != nil {
@@ -1764,7 +1906,7 @@ func (b *bothRunner) dispatch(ctx context.Context, prompt string, numPredict int
 		}
 		req := &bothReq{
 			ctx: ctx, prompt: prompt, numPredict: numPredict, buffered: buffered,
-			run: run, deliver: deliver, started: time.Now(), arrived: arrived, pinned: pin >= 0,
+			run: run, deliver: deliver, started: b.now(), arrived: arrived, pinned: pin >= 0,
 			result: make(chan bothOutcome, 1),
 		}
 		first := newBothRun(req, a, false)
