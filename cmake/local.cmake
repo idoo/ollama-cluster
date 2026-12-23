@@ -11,6 +11,7 @@ set(OLLAMA_LLAMA_BACKENDS "" CACHE STRING
 set(_ollama_mlx_backends_doc "Semicolon-separated MLX backends to build: cuda_v13;metal_v3;metal_v4")
 set(OLLAMA_VERSION "0.0.0" CACHE STRING "Ollama version embedded in the local Go binary")
 set(OLLAMA_GO_EXTRA_LDFLAGS "" CACHE STRING "Additional flags for the Ollama Go linker")
+option(OLLAMA_RPC "Build ggml-rpc-server, the ollama cluster worker, next to llama-server" OFF)
 set(OLLAMA_PAYLOAD_INSTALL_PREFIX "${CMAKE_BINARY_DIR}" CACHE PATH
     "Build-time staging prefix for nested Ollama native payloads")
 set(OLLAMA_MLX_PAYLOAD_INSTALL_PREFIX "" CACHE PATH
@@ -784,9 +785,17 @@ if(OLLAMA_HAVE_LLAMA_SERVER)
         endif()
     endif()
 
+    # ggml-rpc-server is the `ollama cluster` worker. It only comes from the
+    # base build, which installs it next to llama-server. The value is always
+    # passed so turning RPC off also reaches an existing sub-build cache.
+    set(_local_targets llama-server llama-quantize)
+    list(APPEND _cpu_args -DOLLAMA_RPC=${OLLAMA_RPC})
+    if(OLLAMA_RPC)
+        list(APPEND _local_targets ggml-rpc-server)
+    endif()
     ollama_add_llama_server_build(local
         RUNNER_DIR ""
-        TARGETS llama-server llama-quantize
+        TARGETS ${_local_targets}
         CMAKE_ARGS ${_cpu_args})
 
     set(_ollama_local_deps ollama-go ollama-llama-server-local)

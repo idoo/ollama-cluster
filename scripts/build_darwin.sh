@@ -80,6 +80,7 @@ _build_darwin() {
             -DOLLAMA_VERSION="$VERSION" \
             -DOLLAMA_MLX_BACKENDS="$MLX_BACKENDS" \
             -DOLLAMA_LLAMA_BACKENDS= \
+            -DOLLAMA_RPC="${OLLAMA_RPC:-ON}" \
             -DFETCHCONTENT_SOURCE_DIR_LLAMA_CPP=$LLAMA_CPP_SHARED_SRC \
             -DFETCHCONTENT_SOURCE_DIR_MLX=$MLX_SHARED_SRC \
             -DFETCHCONTENT_SOURCE_DIR_MLX-C=$MLX_C_SHARED_SRC \
@@ -101,7 +102,7 @@ _merge_darwin_payload() {
             [ -e "$F" ] || continue
             BASE=$(basename "$F")
             case "$BASE" in
-                llama-server|llama-quantize|mlx_*) continue ;;
+                llama-server|llama-quantize|ggml-rpc-server|mlx_*) continue ;;
             esac
             [ -e "dist/darwin/lib/ollama/$BASE" ] || cp -P "$F" dist/darwin/lib/ollama/
         done
@@ -150,13 +151,31 @@ _prepare_darwin_runtime() {
     chmod +x dist/darwin/llama-quantize
     lipo dist/darwin/llama-quantize -verify_arch x86_64 arm64
 
+    # The ollama cluster worker. Apple RDMA only exists on arm64, so a build
+    # with only one arch of it still ships that arch rather than nothing.
+    rm -f dist/darwin/ggml-rpc-server
+    RPC_AMD=dist/darwin-amd64/lib/ollama/ggml-rpc-server
+    RPC_ARM=dist/darwin-arm64/lib/ollama/ggml-rpc-server
+    if [ -f "$RPC_AMD" ] && [ -f "$RPC_ARM" ]; then
+        lipo -create -output dist/darwin/ggml-rpc-server "$RPC_AMD" "$RPC_ARM"
+        lipo dist/darwin/ggml-rpc-server -verify_arch x86_64 arm64
+    elif [ -f "$RPC_ARM" ]; then
+        cp "$RPC_ARM" dist/darwin/ggml-rpc-server
+    elif [ -f "$RPC_AMD" ]; then
+        cp "$RPC_AMD" dist/darwin/ggml-rpc-server
+    fi
+    [ ! -f dist/darwin/ggml-rpc-server ] || chmod +x dist/darwin/ggml-rpc-server
+
     _merge_darwin_payload
 }
 
 _create_darwin_runtime_tarball() {
     status "Creating universal tarball..."
     rm -f dist/ollama-darwin.tar dist/ollama-darwin.tgz
-    tar -cf dist/ollama-darwin.tar --strip-components 2 dist/darwin/ollama dist/darwin/llama-server dist/darwin/llama-quantize
+    RUNTIME_BINS="dist/darwin/ollama dist/darwin/llama-server dist/darwin/llama-quantize"
+    [ ! -f dist/darwin/ggml-rpc-server ] || RUNTIME_BINS="$RUNTIME_BINS dist/darwin/ggml-rpc-server"
+    # shellcheck disable=SC2086 # RUNTIME_BINS is a list of paths without spaces
+    tar -cf dist/ollama-darwin.tar --strip-components 2 $RUNTIME_BINS
     tar -rf dist/ollama-darwin.tar --strip-components 4 dist/darwin/lib/ollama
     gzip -9vc <dist/ollama-darwin.tar >dist/ollama-darwin.tgz
 }
@@ -169,7 +188,7 @@ _package_darwin_runtime() {
 _sign_darwin() {
     _prepare_darwin_runtime
     if [ -n "$APPLE_IDENTITY" ]; then
-        for F in dist/darwin/ollama dist/darwin/llama-server dist/darwin/llama-quantize dist/darwin/lib/ollama/* dist/darwin/lib/ollama/mlx_metal_v*/*; do
+        for F in dist/darwin/ollama dist/darwin/llama-server dist/darwin/llama-quantize dist/darwin/ggml-rpc-server dist/darwin/lib/ollama/* dist/darwin/lib/ollama/mlx_metal_v*/*; do
             [ -f "$F" ] && [ ! -L "$F" ] || continue
             case "$F" in *_LICENSE|*_NOTICE) continue ;; esac
             codesign -f --timestamp -s "$APPLE_IDENTITY" --identifier ai.ollama.ollama --options=runtime "$F"
@@ -237,6 +256,9 @@ _build_macapp() {
     cp -a dist/darwin/ollama dist/Ollama.app/Contents/Resources/ollama
     cp dist/darwin/llama-server dist/Ollama.app/Contents/Resources/
     cp dist/darwin/llama-quantize dist/Ollama.app/Contents/Resources/
+    if [ -f dist/darwin/ggml-rpc-server ]; then
+        cp dist/darwin/ggml-rpc-server dist/Ollama.app/Contents/Resources/
+    fi
     if [ -d dist/darwin/lib/ollama ]; then
         cp -a dist/darwin/lib/ollama/. dist/Ollama.app/Contents/Resources/
     fi
@@ -247,6 +269,9 @@ _build_macapp() {
         codesign -f --timestamp -s "$APPLE_IDENTITY" --identifier ai.ollama.ollama --options=runtime dist/Ollama.app/Contents/Resources/ollama
         codesign -f --timestamp -s "$APPLE_IDENTITY" --identifier ai.ollama.ollama --options=runtime dist/Ollama.app/Contents/Resources/llama-server
         codesign -f --timestamp -s "$APPLE_IDENTITY" --identifier ai.ollama.ollama --options=runtime dist/Ollama.app/Contents/Resources/llama-quantize
+        if [ -f dist/Ollama.app/Contents/Resources/ggml-rpc-server ]; then
+            codesign -f --timestamp -s "$APPLE_IDENTITY" --identifier ai.ollama.ollama --options=runtime dist/Ollama.app/Contents/Resources/ggml-rpc-server
+        fi
         for lib in dist/Ollama.app/Contents/Resources/*.so dist/Ollama.app/Contents/Resources/*.dylib dist/Ollama.app/Contents/Resources/*.metallib dist/Ollama.app/Contents/Resources/mlx_metal_v*/*.dylib dist/Ollama.app/Contents/Resources/mlx_metal_v*/*.metallib dist/Ollama.app/Contents/Resources/mlx_metal_v*/*.so; do
             [ -f "$lib" ] || continue
             codesign -f --timestamp -s "$APPLE_IDENTITY" --identifier ai.ollama.ollama --options=runtime "$lib"
@@ -256,7 +281,7 @@ _build_macapp() {
 
     rm -f dist/Ollama-darwin.zip
     ditto -c -k --norsrc --keepParent dist/Ollama.app dist/Ollama-darwin.zip
-    (cd dist/Ollama.app/Contents/Resources/; tar -cf - ollama llama-server llama-quantize *.so *.dylib *.metallib *_LICENSE *_NOTICE mlx_metal_v*/ 2>/dev/null) | gzip -9vc > dist/ollama-darwin.tgz
+    (cd dist/Ollama.app/Contents/Resources/; tar -cf - ollama llama-server llama-quantize ggml-rpc-server *.so *.dylib *.metallib *_LICENSE *_NOTICE mlx_metal_v*/ 2>/dev/null) | gzip -9vc > dist/ollama-darwin.tgz
 
     # Notarize and Staple
     if [ -n "$APPLE_IDENTITY" ]; then

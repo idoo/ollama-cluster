@@ -624,9 +624,18 @@ else()
         endforeach()
     endif()
 
+    # Only the runtime parts belong in the payload. Static archives (the macOS
+    # build is static) and the PUBLIC_HEADER/PRIVATE_HEADER lists of ggml and
+    # mtmd would otherwise go to the default "Unspecified" component, and those
+    # header paths are relative to llama.cpp's source dirs, so a plain
+    # `cmake --install` looked for them under llama/server and failed.
+    # Excluded from all, they never install.
     install(TARGETS ${_llama_server_base_libs}
         RUNTIME DESTINATION ${_base_dest} COMPONENT llama-server OPTIONAL
-        LIBRARY DESTINATION ${_base_dest} COMPONENT llama-server OPTIONAL)
+        LIBRARY DESTINATION ${_base_dest} COMPONENT llama-server OPTIONAL
+        ARCHIVE COMPONENT llama-dev EXCLUDE_FROM_ALL
+        PUBLIC_HEADER COMPONENT llama-dev EXCLUDE_FROM_ALL
+        PRIVATE_HEADER COMPONENT llama-dev EXCLUDE_FROM_ALL)
 
     get_target_property(_llama_cpp_license_source llama SOURCE_DIR)
     if(NOT _llama_cpp_license_source OR _llama_cpp_license_source MATCHES "-NOTFOUND$")
