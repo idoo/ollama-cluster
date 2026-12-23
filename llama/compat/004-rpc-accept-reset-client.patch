@@ -1,0 +1,41 @@
+diff --git a/ggml/src/ggml-rpc/transport.cpp b/ggml/src/ggml-rpc/transport.cpp
+index c7d9f5321..eed3d5546 100644
+--- a/ggml/src/ggml-rpc/transport.cpp
++++ b/ggml/src/ggml-rpc/transport.cpp
+@@ -724,16 +724,27 @@ static bool set_reuse_addr(sockfd_t sockfd) {
+ }
+ 
+ socket_ptr socket_t::accept() {
+-    auto client_socket_fd = ::accept(pimpl->fd, NULL, NULL);
+-    if (!is_valid_fd(client_socket_fd)) {
+-        return nullptr;
+-    }
+-    if (!set_no_delay(client_socket_fd)) {
+-        LOG_ERROR("Failed to set TCP_NODELAY\n");
+-        return nullptr;
++    while (true) {
++        auto client_socket_fd = ::accept(pimpl->fd, NULL, NULL);
++        if (!is_valid_fd(client_socket_fd)) {
++            return nullptr;
++        }
++        if (!set_no_delay(client_socket_fd)) {
++            // macOS hands out the socket of a client that reset the connection
++            // while it waited in the listen queue (a killed llama-server), and
++            // setsockopt fails on it. That client is gone, the listener is
++            // fine: returning nullptr here would end the whole server.
++            LOG_ERROR("Failed to set TCP_NODELAY, dropping the connection\n");
++#ifdef _WIN32
++            closesocket(client_socket_fd);
++#else
++            close(client_socket_fd);
++#endif
++            continue;
++        }
++        LOG_DBG("[%s] accepted client connection\n", __func__);
++        return socket_ptr(new socket_t(std::make_unique<impl>(client_socket_fd)));
+     }
+-    LOG_DBG("[%s] accepted client connection\n", __func__);
+-    return socket_ptr(new socket_t(std::make_unique<impl>(client_socket_fd)));
+ }
+ 
+ socket_ptr socket_t::create_server(const char * host, int port) {

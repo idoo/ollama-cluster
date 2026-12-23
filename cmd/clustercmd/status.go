@@ -280,23 +280,37 @@ func doctorContainer(ctx context.Context, r *report, m *mainOllama) {
 	}
 }
 
+// doctorFix is the fix doctor prints for a problem of the worker conf. A
+// fix that points to doctor itself becomes the next step: the log of the
+// worker, or, for a worker this machine has no SSH access to, the command
+// that starts it there.
+func doctorFix(conf cluster.Worker, fix string) string {
+	switch {
+	case fix != cluster.DoctorFix:
+		return fix
+	case conf.SSH != "":
+		return "ssh " + conf.SSH + " " + workerLogHint(conf)
+	}
+	return "on the worker: ollama " + strings.Join(workerArgs(conf, false), " ")
+}
+
 func doctorWorker(ctx context.Context, r *report, m *mainOllama, c cluster.WorkerCheck) {
 	w := c.Worker
 	osName := w.System()
+	// The check carries only the route it used; the fix, the firewall and
+	// the route rows are about every route the worker was added with.
+	conf := configuredWorker(&m.status.Config, w)
 	name := "Worker"
 	switch {
 	case !c.Usable:
-		r.problem(name, w.Label(), c.Problem, c.Fix)
+		r.problem(name, w.Label(), c.Problem, doctorFix(conf, c.Fix))
 	case strings.Contains(c.Problem, "Local Network"):
 		// Usable through another path, but this machine may not open
 		// connections to the LAN; the text comes from cluster/status.go.
-		r.problem("Local Network", w.Label(), c.Problem, c.Fix)
+		r.problem("Local Network", w.Label(), c.Problem, doctorFix(conf, c.Fix))
 	default:
 		r.ok(name, fmt.Sprintf("%s %s, Ollama %s, %s", w.Label(), w.Endpoint(), c.Status.Version, busyState(c)))
 	}
-	// The check carries only the route it used; the firewall and the route
-	// rows are about every route the worker was added with.
-	conf := configuredWorker(&m.status.Config, w)
 	tbActive := false
 	if cableIdle(conf, c) {
 		// The check knows only that the cable address is missing here, not
@@ -361,6 +375,9 @@ func doctorWorker(ctx context.Context, r *report, m *mainOllama, c cluster.Worke
 				fix = rdmaFix
 			}
 			r.warn("Transport", c.Status.Transport, "The link runs without RDMA, model loading and generation are slower.", fix)
+		}
+		if off := tensorOff(&m.status.Config); tcpOnly && len(off) > 0 {
+			r.warn("Tensor", "on, over a link without RDMA", "Tensor parallelism exchanges partial results many times per token, and over TCP each exchange waits for the network: generation is slower than on one machine (between two Macs over a USB-C cable llama3.1:8b gave 2.7 tok/s, against 26 with the whole model on the worker).", strings.Join(off, "; "))
 		}
 		if c.Status.Restarts > 0 {
 			why := "The RPC server on the worker exited and was started again."
@@ -645,6 +662,27 @@ func usbMacLinkSpeed(out string) string {
 	return ""
 }
 
+// tensorOff lists the commands that turn off what asks for tensor
+// parallelism in the configuration: the default and the rules of single
+// models. Empty when nothing asks for it.
+func tensorOff(c *cluster.Config) []string {
+	var cmds []string
+	if c.Tensor {
+		cmds = append(cmds, "ollama cluster policy tensor off")
+	}
+	var names []string
+	for n, place := range c.Models {
+		if place == cluster.PlaceTensor {
+			names = append(names, n)
+		}
+	}
+	slices.Sort(names)
+	for _, n := range names {
+		cmds = append(cmds, "ollama cluster policy model "+n+" auto")
+	}
+	return cmds
+}
+
 // usbCableNote warns about a USB 2.0 cable to the other Mac. It is empty
 // when the speed is unknown: the Mac that became USB device does not see
 // it.
@@ -656,7 +694,7 @@ func usbCableNote(ctx context.Context) string {
 	if err != nil || usbMacLinkSpeed(out) != "480 Mb/s" {
 		return ""
 	}
-	return "USB 2.0 cable (480 Mb/s): fine for generation, slow for loading a model onto the worker; a USB 3, USB4 or Thunderbolt cable loads faster"
+	return "USB 2.0 cable (480 Mb/s): a model loads onto the worker at about 40 MB/s and generates there at 25-35 tok/s at most; a USB 3, USB4 or Thunderbolt cable is faster"
 }
 
 // routeRow is one "Route" row of doctor; Level is "ok", "info" or "warn".

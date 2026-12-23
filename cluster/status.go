@@ -181,6 +181,10 @@ type WorkerCheck struct {
 	Fix     string `json:"fix,omitempty"`
 }
 
+// DoctorFix is the Fix of a problem that has no single command: 'status'
+// sends the reader to doctor, and doctor names the next step itself.
+const DoctorFix = "ollama cluster doctor"
+
 const probeTimeout = 1500 * time.Millisecond
 
 var httpClient = &http.Client{
@@ -433,7 +437,7 @@ func CheckWorker(ctx context.Context, w Worker) WorkerCheck {
 		}
 	}
 
-	c := WorkerCheck{Worker: w.Via(routes[0]), Routes: states, Fix: "ollama cluster doctor"}
+	c := WorkerCheck{Worker: w.Via(routes[0]), Routes: states, Fix: DoctorFix}
 	if blocked != nil {
 		c.Problem, c.Fix = blocked.Problem(), blocked.Fix()
 		return c
@@ -503,10 +507,10 @@ func checkStatus(w Worker, st *WorkerStatus) WorkerCheck {
 		c.Fix = "ollama cluster upgrade"
 	case !st.Running:
 		c.Problem = fmt.Sprintf("worker %s answers, but its RPC server is not running: %s", w.Label(), st.LastError)
-		c.Fix = "ollama cluster doctor"
+		c.Fix = DoctorFix
 	case len(st.Devices) == 0:
 		c.Problem = fmt.Sprintf("worker %s reports no GPU.", w.Label())
-		c.Fix = "ollama cluster doctor"
+		c.Fix = DoctorFix
 	default:
 		c.Usable = true
 		c.Busy = st.busy()
@@ -699,6 +703,20 @@ func cachedChecks(ctx context.Context, cfg *Config) []WorkerCheck {
 		go func() {
 			defer wg.Done()
 			c := checkAfterRelease(ctx, w)
+			if !c.Usable && ctx.Err() != nil {
+				// The caller ran out of time: the scheduler polls the
+				// devices under a deadline while an unloaded model frees
+				// its memory, and the last poll often starts as the
+				// deadline passes. That says nothing about the worker;
+				// remembered as a failure it would keep the next model
+				// off the worker for 10 seconds. Keep what the last full
+				// check found.
+				if ok {
+					c = cached.check
+				}
+				checks[i] = c
+				return
+			}
 			checkCacheMu.Lock()
 			checkCache[key] = cachedCheck{check: c, at: time.Now(), endpoints: endpoints}
 			checkCacheMu.Unlock()

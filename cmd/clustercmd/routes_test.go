@@ -140,6 +140,38 @@ func TestRouteRowsUnpluggedUSBOnly(t *testing.T) {
 	}
 }
 
+// doctor must not send the reader to doctor: it names the log of the worker,
+// or, without SSH access (a worker started by hand), the command that starts
+// it, with the default ports when cluster.json leaves them out.
+func TestDoctorFix(t *testing.T) {
+	conf := autoCableWorker()
+	if got, want := doctorFix(conf, cluster.DoctorFix), "ssh ivan@air tail -50 ~/.ollama-cluster/worker.log"; got != want {
+		t.Errorf("with SSH: %q, want %q", got, want)
+	}
+	if got := doctorFix(conf, "ollama cluster upgrade"); got != "ollama cluster upgrade" {
+		t.Errorf("a fix of its own: %q", got)
+	}
+	conf.SSH = ""
+	if got, want := doctorFix(conf, cluster.DoctorFix), "on the worker: ollama cluster worker --addr 10.100.48.2 --addr 192.168.1.20 --auto-cable --port 50052 --status-port 50053"; got != want {
+		t.Errorf("without SSH: %q, want %q", got, want)
+	}
+}
+
+// The fix of the tensor warning must turn off everything that asks for
+// tensor parallelism: the default and each model rule, and nothing else.
+func TestTensorOff(t *testing.T) {
+	if got := tensorOff(&cluster.Config{Models: map[string]string{"a": cluster.PlaceWorker}}); len(got) != 0 {
+		t.Errorf("nothing asks for tensor parallelism: %v", got)
+	}
+	c := &cluster.Config{Tensor: true, Models: map[string]string{
+		"qwen3:8b": cluster.PlaceTensor, "a:1b": cluster.PlaceTensor, "b": cluster.PlaceHere,
+	}}
+	want := []string{"ollama cluster policy tensor off", "ollama cluster policy model a:1b auto", "ollama cluster policy model qwen3:8b auto"}
+	if got := tensorOff(c); !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
 func TestCableHint(t *testing.T) {
 	if got, want := cableHint(cableWorker(), cluster.RouteDirect), "plug a Thunderbolt 3/4/5 or USB4 cable, or a network cable, between the machines"; got != want {
 		t.Errorf("fixed cable: %q", got)

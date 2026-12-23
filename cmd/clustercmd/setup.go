@@ -738,7 +738,15 @@ func workerArgs(w cluster.Worker, cache bool) []string {
 	if w.AutoCable {
 		args = append(args, "--auto-cable")
 	}
-	args = append(args, "--port", strconv.Itoa(w.RPCPort), "--status-port", strconv.Itoa(w.StatusPort))
+	// a worker written into cluster.json by hand may leave the ports out
+	rpc, status := w.RPCPort, w.StatusPort
+	if rpc == 0 {
+		rpc = cluster.DefaultRPCPort
+	}
+	if status == 0 {
+		status = cluster.DefaultStatusPort
+	}
+	args = append(args, "--port", strconv.Itoa(rpc), "--status-port", strconv.Itoa(status))
 	// upgrade passes false and keeps what add set
 	if cache || w.Cache {
 		args = append(args, "--cache")
@@ -1182,6 +1190,11 @@ func removeCmd() *cobra.Command {
 
 			fmt.Println("This will:")
 			for _, w := range cfg.Workers {
+				if w.SSH == "" {
+					// started by hand there: this machine cannot stop it
+					fmt.Printf("  - take worker %s out of the configuration; it has no SSH target, so stop it there by hand\n", w.Label())
+					continue
+				}
 				fmt.Printf("  - stop and remove the worker on %s and its firewall rule\n", w.Label())
 			}
 			for _, w := range cfg.Workers {
@@ -1205,7 +1218,7 @@ func removeCmd() *cobra.Command {
 
 			for _, w := range cfg.Workers {
 				if w.SSH == "" {
-					step("Worker %s has no SSH target; remove it there by hand", w.Label())
+					step("Worker %s has no SSH target; stop it there by hand (Ctrl-C in its window, or its service)", w.Label())
 					continue
 				}
 				rm := remote{target: w.SSH}

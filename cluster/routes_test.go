@@ -234,6 +234,43 @@ func TestReleasedOverLAN(t *testing.T) {
 	}
 }
 
+// The scheduler polls the devices under a deadline while a model unloads. A
+// check cut short by that deadline must not be remembered as a failure of
+// the worker: the model loaded next would stay off the worker.
+func TestCachedChecksCallerOutOfTime(t *testing.T) {
+	fakeRoutes(t, []string{"192.168.1.10"}, "192.168.1.20")
+	answer := probe
+	probe = func(ctx context.Context, w Worker) (*WorkerStatus, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return answer(ctx, w)
+	}
+	checkCacheMu.Lock()
+	clear(checkCache)
+	checkCacheMu.Unlock()
+	cfg := &Config{Workers: []Worker{routeWorker}}
+	if c := cachedChecks(t.Context(), cfg)[0]; !c.Usable {
+		t.Fatalf("worker not usable: %s", c.Problem)
+	}
+	// the usable check has run out, so the next call probes again
+	checkCacheMu.Lock()
+	for k, c := range checkCache {
+		c.at = c.at.Add(-2 * time.Second)
+		checkCache[k] = c
+	}
+	checkCacheMu.Unlock()
+
+	late, cancel := context.WithCancel(t.Context())
+	cancel()
+	if c := cachedChecks(late, cfg)[0]; !c.Usable {
+		t.Errorf("caller out of time: got %q, want the last full check", c.Problem)
+	}
+	if c := cachedChecks(t.Context(), cfg)[0]; !c.Usable {
+		t.Errorf("the next model load does not see the worker: %s", c.Problem)
+	}
+}
+
 func TestLogTransitionRouteSwitch(t *testing.T) {
 	var buf bytes.Buffer
 	old := slog.Default()

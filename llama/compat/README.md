@@ -44,6 +44,17 @@ intentionally skipped so a developer can iterate on a local llama.cpp tree.
   Qwen3.5 exported by ternary-lab. Both tensors are optional, so regular
   Qwen3.5 GGUFs load and compute unchanged. Applies on b11351, b11669,
   b11901 and b12257.
+- `004-rpc-accept-reset-client.patch` - `socket_t::accept()` in
+  `ggml/src/ggml-rpc/transport.cpp` drops a client that reset its connection
+  while it waited in the listen queue and keeps accepting. On macOS `accept()`
+  hands out the socket of such a client and `setsockopt(TCP_NODELAY)` fails on
+  it; upstream then returns from `rpc_serve`, so `ggml-rpc-server` exits
+  ("Failed to set TCP_NODELAY", "Failed to accept client connection"). A Mac
+  worker hit it when a model that ran with tensor parallelism unloaded
+  (llama-server is killed with a connection still queued; once in three such
+  unloads) and was down for the 2 s until its supervisor started the RPC
+  server again, so the model loaded next stayed off the worker. Applies on
+  b12257. Drop it once upstream has the same fix.
 - `compat.cmake` - CMake glue that invokes the shared
   `cmake/apply-git-patches.cmake` idempotent applier (used by
   `llama/server/CMakeLists.txt`) for every `*.patch` under

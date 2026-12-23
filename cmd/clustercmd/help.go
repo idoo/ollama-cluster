@@ -252,7 +252,8 @@ The model is unloaded between runs, so applications using it wait; you are
 asked first when it is loaded (or use --yes). A model that cannot fit here
 alone is not run here. Use it to decide where a model should go: split by
 layers, a model that fits one machine is faster there; tensor parallel
-usually generates faster than one machine.`,
+generates faster than one machine over a link with RDMA and several times
+slower over TCP.`,
 		example: `  ollama cluster bench qwen3.5:122b
   ollama cluster bench qwen3.5:122b --only split,worker --repeat 5
   ollama cluster bench llama3.1:8b --prompt-tokens 2048 --tokens 256
@@ -279,9 +280,12 @@ leaves that memory free.
 
 Tensor parallelism ('ollama cluster policy tensor on') runs models with
 llama.cpp -sm tensor: both machines compute every layer with half of the
-model each, so generation is faster than on one machine, also for models that
-fit here. The model takes the worker; while the worker holds another model, or
-half of the model does not fit on one machine, the policy decides.
+model each. Over a link with RDMA generation is faster than on one machine,
+also for models that fit here. Over TCP (Wi-Fi, Ethernet, a cable without
+RDMA) the machines wait for the network many times per token and
+generation is several times slower than on one machine: leave it off there.
+The model takes the worker; while the worker holds another model, or half of
+the model does not fit on one machine, the policy decides.
 
 Rules for single models win over the policy and over tensor parallelism:
   here    this machine only

@@ -179,10 +179,11 @@ func printPolicy(c *cluster.Config) {
 	}
 	if c.Tensor {
 		fmt.Println("\nModels without a rule of their own run with tensor parallelism: both machines")
-		fmt.Println("compute every layer, half of the model on each, which generates faster than")
-		fmt.Println("one machine. The model takes a slot of the worker even when it fits here.")
-		fmt.Println("While all slots of the worker hold a model, or half of the model does not fit")
-		fmt.Println("on one of the machines, the policy above decides.")
+		fmt.Println("compute every layer, half of the model on each. Over a link with RDMA this")
+		fmt.Println("generates faster than one machine; over TCP (Wi-Fi, Ethernet, a cable")
+		fmt.Println("without RDMA) it is several times slower. The model takes a slot of the")
+		fmt.Println("worker even when it fits here. While all slots of the worker hold a model, or")
+		fmt.Println("half of the model does not fit on one of the machines, the policy above decides.")
 	}
 	if c.Policy == cluster.PolicyWorkerFirst {
 		fmt.Println("\nA model that fits on the worker loads there only; a larger one is split")

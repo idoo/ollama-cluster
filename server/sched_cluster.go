@@ -302,7 +302,10 @@ func clusterFitError(modelName string, systemInfo ml.SystemInfo, allGpus, loadGp
 	}
 
 	var reasons []string
-	if len(remote) > 0 {
+	if rule, ok := cfg.Rule(modelName); ok && rule == cluster.PlaceHere {
+		// the worker may be free: the rule is what keeps the model off it
+		reasons = append(reasons, fmt.Sprintf("its rule keeps it on this machine (ollama cluster policy model %s auto removes the rule)", modelName))
+	} else if len(remote) > 0 {
 		reasons = append(reasons, "the cluster worker has no free RPC slot, all of them hold a model")
 	} else {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

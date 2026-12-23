@@ -109,7 +109,7 @@ This records both routes. Each model load takes the cable while it is plugged in
 
 Adding without the cable: with `--allow-lan`, `add` prepares the cable too (the Thunderbolt addresses when both Macs have the port, and the search for a USB-C cable), and the cable is used from the first model load after it is plugged in. Without `--allow-lan`, `add` stops and asks for the cable.
 
-What the cable changes for speed. Generation pays the network delay on every token, and the cable removes it: between an M1 Max MacBook Pro and an M3 MacBook Pro, ping over a USB 2.0 charging cable took 0.67 ms on average (0.90 ms at most), against 26.9 ms on average (208 ms at most) over Wi-Fi. Loading a model onto the worker is limited by the cable: USB 2.0 is 480 Mb/s, so that is fine for generation and slow for loading; a Thunderbolt 3/4/5 or USB4 cable loads faster. Generation speed over the USB-C cable has not been measured yet.
+What the cable changes for speed. Generation pays the network on every token, and the cable takes most of that away: between an M1 Max MacBook Pro and an M5 Max MacBook Pro, ping over a USB 2.0 charging cable took 0.67 ms on average (0.90 ms at most), against 26.9 ms on average (208 ms at most) over Wi-Fi, and a model on the worker generated about three times faster over the cable than over Wi-Fi ([measured](#measured-between-two-macs-over-a-usb-c-cable)). A USB 2.0 cable (480 Mb/s) is still the limit of that route: a model loads onto the worker at about 40 MB/s (4.9 GB in 2 minutes) and generates there at 25-35 tok/s at most, whatever the worker reaches alone. A USB 3, Thunderbolt 3/4/5 or USB4 cable has many times the bandwidth; it has not been measured between Macs here.
 
 `ollama cluster doctor` shows every route of the worker:
 
@@ -152,6 +152,34 @@ On a Mac the worker is a LaunchAgent (`com.ollama.cluster-worker`, log in `~/.ol
 sudo pmset -a sleep 0 disksleep 0
 ```
 
+### A worker without SSH
+
+`ollama cluster add` sets the worker up over SSH. A Mac that accepts no SSH (Remote Login off, a managed Mac) can still be a worker: start the worker there by hand and write it into `cluster.json` on the main Mac.
+
+On the worker, in Terminal, from the unpacked build:
+
+```sh
+bin/ollama cluster worker --auto-cable                       # a USB-C cable only
+bin/ollama cluster worker --auto-cable --addr 192.168.1.64   # and its address on the local network
+```
+
+It runs in that window until Ctrl-C and installs nothing. The [Application Firewall](#application-firewall) applies as to any worker: a build signed with a Developer ID is admitted without a question while "Automatically allow downloaded signed software" is on.
+
+On the main Mac, `cluster.json` (see [Day to day](#day-to-day) for where it lives):
+
+```json
+{"workers": [{
+  "name": "work", "host": "other-mac.local", "auto_cable": true,
+  "addr": "169.254.190.5", "local_addr": "169.254.123.29", "link": "direct",
+  "lan": {"addr": "192.168.1.64", "local_addr": "192.168.1.6"},
+  "mode": "native", "os": "darwin", "arch": "arm64"
+}]}
+```
+
+`addr` and `local_addr` are the self-assigned addresses of the cable on the worker and on this Mac as they are now (`dns-sd -G v4 other-mac.local` and `ifconfig`); the pair found at each model load replaces them. `lan` is the worker and this Mac on the local network; leave it out when the worker runs without `--addr`.
+
+`status`, `doctor` and `policy` work as with any worker; `doctor` prints the command that starts the worker when it does not answer. `upgrade` and `remove` cannot reach it: `remove` takes it out of the configuration and says that the worker is to be stopped by hand.
+
 ### Application Firewall
 
 The macOS Application Firewall is on by default. A locally built (ad-hoc signed) `ggml-rpc-server` that accepts connections makes macOS ask "Allow incoming connections?" on the worker's screen, and until someone clicks Allow the head hangs ("RPC hello exchange with the server failed"). Two ways out:
@@ -193,7 +221,36 @@ Every placement produced the same text as the single machine. The drop is the ne
 
 The switch between routes was checked with the Linux worker on two addresses, the first one standing in for the cable: with both up the model loads over the first; after the first address is taken away the next load goes over the second, and back again once it returns. A model that was loaded over the address that went away is given up by the worker after about 8 seconds, which frees its memory there. Every load produced the same text.
 
-The USB-C cable route was run end to end on Linux, with the main Ollama and the worker in two network namespaces joined by a link with self-assigned addresses and the name of the worker in `/etc/hosts`: the worker is found by name and the model splits over the link; after both ends get other addresses under a loaded model, the runner is stopped and the next request loads the model over the new addresses; with the link down the model loads on the main machine, and with the local network as the second route it loads over that; with the link up again the next load is back on it, without any command. Every load produced the same text as one machine. Between two Macs these parts were run: the main Mac finds the other Mac by name on a USB 2.0 charging cable in 11 ms, and `add --allow-lan`, `doctor` and `remove` with the cable unplugged. Generation over a USB-C cable between two Macs has not been run yet.
+The USB-C cable route was run end to end on Linux, with the main Ollama and the worker in two network namespaces joined by a link with self-assigned addresses and the name of the worker in `/etc/hosts`: the worker is found by name and the model splits over the link; after both ends get other addresses under a loaded model, the runner is stopped and the next request loads the model over the new addresses; with the link down the model loads on the main machine, and with the local network as the second route it loads over that; with the link up again the next load is back on it, without any command. Every load produced the same text as one machine. Between two Macs the cable was run plugged in (next section; 140 requests in a row over 7 minutes without an error), and `add --allow-lan`, `doctor` and `remove` with the cable unplugged. Unplugging the cable under a loaded model has not been run between two Macs yet.
+
+### Measured between two Macs over a USB-C cable
+
+Head: MacBook Pro M1 Max 64 GB, busy with other work during the run (load average 8 and above, another model server on its GPU, 3-6 GiB of memory free). Worker: MacBook Pro M5 Max 64 GB with about 21 GiB free. Cable: the USB 2.0 charging cable, the head as USB host. Greedy decoding, 256 tokens, `num_ctx` 4096, three requests per row through `/api/generate`:
+
+| Model | Placement | Route | Load | Generation |
+|---|---|---|---:|---:|
+| llama3.1:8b | one machine (the busy M1 Max) | | 3 s | 15.5-16.5 tok/s |
+| llama3.1:8b | whole model on the worker | USB-C cable | 128 s | 25.8-28.7 tok/s |
+| llama3.1:8b | split by layers | USB-C cable | 63 s | 20.4-28.0 tok/s |
+| llama3.1:8b | tensor parallel | USB-C cable | 75 s | 2.7 tok/s |
+| qwen2.5:0.5b | one machine (the busy M1 Max) | | 2 s | 63-75 tok/s |
+| qwen2.5:0.5b | whole model on the worker | USB-C cable | 11 s | 32-37 tok/s |
+| qwen2.5:0.5b | split by layers | USB-C cable | 4 s | 55-73 tok/s |
+| qwen2.5:0.5b | tensor parallel | USB-C cable | 10 s | 2.7-3.2 tok/s |
+| qwen2.5:0.5b | whole model on the worker | Wi-Fi | 13 s | 10.9-12.9 tok/s |
+| qwen2.5:0.5b | split by layers | Wi-Fi | 7 s | 13.3-17.3 tok/s |
+| qwen2.5:0.5b | tensor parallel | Wi-Fi | 15 s | 1.0 tok/s |
+
+What the rows say:
+
+- The cable route works between two Macs as it is: the head found the worker by its name on the self-assigned addresses, and `doctor` showed `cable 169.254.190.5 (USB-C, self-assigned address), in use`.
+- With the model on the worker, the cable generates about three times faster than Wi-Fi (32-37 against 11-13 tok/s).
+- The USB 2.0 cable is the limit of a model that lives on the worker: 25-35 tok/s for a small and for a medium model alike, and 38 MB/s while loading.
+- A busy head gains from the worker even over this cable: llama3.1:8b ran at 26-29 tok/s on the worker against 16 on the head, and took no memory of the head. Earlier in the same session the head had 3.4 GiB free and could not load the model at all.
+- Tensor parallelism is not for these links: 2.7-3.2 tok/s over the cable and 1.0 over Wi-Fi (see [Tensor parallelism](#tensor-parallelism)).
+- llama3.1:8b produced the same text in every row. qwen2.5:0.5b produced the text of one machine in the rows split by layers and in the first request with the model on the worker; the later requests on the worker and tensor parallel produced another text. The cause was not looked into.
+
+The worker of this run was started by hand, because the Mac accepts no SSH: see [A worker without SSH](#a-worker-without-ssh).
 
 ## Mixed pairs and other Linux machines
 
@@ -257,7 +314,9 @@ How it reaches llama-server: a model placed only on the worker starts with `--de
 
 ### Tensor parallelism
 
-Split by layers, the two machines compute one after the other, so a split model is slower than the same model on one machine. With tensor parallelism (llama.cpp `-sm tensor` over RPC, from llama.cpp b11521) both machines compute every layer, each with half of the weights, and exchange partial results directly; generation gets faster than on one machine, also for models that fit here. Turn it on for all models with `ollama cluster policy tensor on`, or for one model with `ollama cluster policy model <name> tensor`; a request can force or forbid it with `"cluster_tensor": true` or `false` in its options.
+Split by layers, the two machines compute one after the other, so a split model is slower than the same model on one machine. With tensor parallelism (llama.cpp `-sm tensor` over RPC, from llama.cpp b11521) both machines compute every layer, each with half of the weights, and exchange partial results directly; over a link with RDMA generation gets faster than on one machine, also for models that fit here. Turn it on for all models with `ollama cluster policy tensor on`, or for one model with `ollama cluster policy model <name> tensor`; a request can force or forbid it with `"cluster_tensor": true` or `false` in its options.
+
+It needs RDMA. The machines exchange partial results many times per token, and over TCP each exchange waits for the network: between two Macs llama3.1:8b generated 2.7 tok/s over a USB-C cable (26-29 with the whole model on the worker) and qwen2.5:0.5b 1.0 tok/s over Wi-Fi ([measured](#measured-between-two-macs-over-a-usb-c-cable)). `ollama cluster doctor` warns when tensor parallelism is on and the link to the worker has no RDMA.
 
 How it runs: llama.cpp pairs exactly two RPC servers, so the GPU of this machine is served by a second RPC server that Ollama starts next to llama-server and stops with it. It listens on the address of this machine on the route the model loads over (`local_addr` of the worker, or of its `lan` route while the cable is unplugged): through 127.0.0.1 the connection stays on TCP and generation was 4x slower than on one machine (llama3.1:8b 13 tok/s). llama-server gets `--rpc <worker>,<this machine> --device RPC0,RPC1 --split-mode tensor --tensor-split 1,1 -ngl 999 --fit off`. The worker comes first: the first server listens for the second one on its RPC port + 1000 (51052 for the first slot of the worker, 51054 and 51055 for the next ones).
 

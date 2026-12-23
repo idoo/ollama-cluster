@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -164,6 +165,33 @@ func TestWorkerRuleUnknownSize(t *testing.T) {
 	gpus, _ := selectClusterPlacement("m", sys, local, remote, 0, 0, api.DefaultOptions())
 	if !workersOnly(gpus) {
 		t.Fatalf("unknown size with a worker rule must go to the worker: %v", gpus)
+	}
+}
+
+// A model with the rule 'here' that does not fit here: the error must name
+// the rule, not a worker without free slots (the worker is free).
+func TestClusterFitErrorHereRule(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "cluster.json")
+	t.Setenv("OLLAMA_CLUSTER_CONFIG", cfgPath)
+	cfg := &cluster.Config{
+		Workers: []cluster.Worker{{Name: "w", Addr: "10.100.48.2"}},
+		Models:  map[string]string{"m": cluster.PlaceHere},
+	}
+	if err := cfg.SaveFile(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	sys := ml.SystemInfo{TotalMemory: 64 * format.GigaByte, FreeMemory: 3 * format.GigaByte}
+	local := []ml.DeviceInfo{{DeviceID: ml.DeviceID{ID: "0", Library: "Metal"}, Name: "MTL0", Integrated: true, TotalMemory: 56 * format.GigaByte, FreeMemory: 3 * format.GigaByte}}
+	remote := []ml.DeviceInfo{{DeviceID: ml.DeviceID{ID: "10.100.48.2:50052/0", Library: cluster.RemoteLibrary}, TotalMemory: 56 * format.GigaByte, FreeMemory: 24 * format.GigaByte}}
+
+	err := clusterFitError("m", sys, append(slices.Clone(local), remote...), local, 5*format.GigaByte, 0, api.DefaultOptions())
+	if err == nil || !strings.Contains(err.Error(), "its rule keeps it on this machine") || strings.Contains(err.Error(), "RPC slot") {
+		t.Fatalf("rule here: %v", err)
+	}
+	// without the rule the worker devices were left out because it is full
+	err = clusterFitError("other", sys, append(slices.Clone(local), remote...), local, 5*format.GigaByte, 0, api.DefaultOptions())
+	if err == nil || !strings.Contains(err.Error(), "no free RPC slot") {
+		t.Fatalf("no rule: %v", err)
 	}
 }
 
