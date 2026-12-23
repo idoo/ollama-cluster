@@ -126,6 +126,18 @@ type Worker struct {
 	llamaExe    func() (string, error)
 	killProc    func(pid int) error
 	pidMu       sync.Mutex
+
+	// children are the processes the worker started (startChild); once
+	// stopping is set none starts any more. childStop is how long a
+	// stopping child may take before it is killed. rpcExe and portListener
+	// find an RPC server a killed worker left on a port. Tests replace
+	// them.
+	childMu      sync.Mutex
+	children     map[*child]struct{}
+	stopping     bool
+	childStop    time.Duration
+	rpcExe       func() (string, error)
+	portListener func(port int) (int, bool)
 }
 
 // slot is one RPC server.
@@ -203,11 +215,14 @@ func newWorker(opts Options) *Worker {
 		devices: func(ctx context.Context) ([]cluster.RemoteDevice, error) {
 			return listDevices(ctx, rpcLibDirs())
 		},
-		now:       time.Now,
-		poll:      2 * time.Second,
-		goneGrace: cluster.RouteGoneGrace,
-		runners:   map[string]*runner{},
-		runLlama:  runLlamaServer,
+		now:          time.Now,
+		poll:         2 * time.Second,
+		goneGrace:    cluster.RouteGoneGrace,
+		runners:      map[string]*runner{},
+		children:     map[*child]struct{}{},
+		childStop:    childStopWait,
+		rpcExe:       func() (string, error) { return llm.FindLlamaCppBinary("ggml-rpc-server") },
+		portListener: portListener,
 		// no response timeout: a generation streams as long as it takes;
 		// no compression, so the bytes of llama-server pass as they are.
 		// A new connection per request, as the main Ollama uses towards its
@@ -226,6 +241,7 @@ func newWorker(opts Options) *Worker {
 		w.sockets = w.outputSockets
 	}
 	w.run = w.runServer
+	w.runLlama = w.runLlamaServer
 	w.selfAssigned = cluster.SelfAssignedAddrs
 	w.listen = net.Listen
 	w.slots = []*slot{{index: 0, port: opts.RPCPort}}
@@ -249,8 +265,22 @@ func Run(ctx context.Context, opts Options) error {
 		}
 	}
 
+	// The signals that ask the worker to stop end ctx instead of the
+	// process, so the children are stopped below; before, SIGTERM ended
+	// the worker at once and left its RPC server running.
+	ctx, stopSignals := signalContext(ctx)
+	defer stopSignals()
+	ctx, cancel := context.WithCancel(ctx)
+
 	hostname, _ := os.Hostname()
 	w := newWorker(opts)
+	// however Run ends, no RPC server and no runner outlives it
+	defer func() {
+		cancel()
+		slog.Info("cluster worker stopping")
+		w.stopRunners()
+		w.stopChildren()
+	}()
 	w.status = cluster.WorkerStatus{
 		Hostname:  hostname,
 		Version:   version.Version,
@@ -262,6 +292,7 @@ func Run(ctx context.Context, opts Options) error {
 		slog.Warn("native runners are off: "+noBlobDir, "error", "the user cache directory is unknown")
 	}
 	w.killLeftoverRunners()
+	w.stopLeftoverRPC()
 
 	srv := &http.Server{Handler: w.handler(), ReadHeaderTimeout: 5 * time.Second}
 	listeners := map[string]net.Listener{}
@@ -282,10 +313,7 @@ func Run(ctx context.Context, opts Options) error {
 	go w.listenLoop(ctx, srv, listeners)
 	go w.reapLoop(ctx)
 	go w.runnerLoop(ctx)
-	err := w.supervise(ctx)
-	// a runner must not outlive the worker that answers for it
-	w.stopRunners()
-	return err
+	return w.supervise(ctx)
 }
 
 // selfAssignedNet is the only network an address that is not in Addrs may be
@@ -627,12 +655,13 @@ func (w *Worker) runServer(ctx context.Context, s *slot) error {
 	cmd.Stderr = cmd.Stdout
 
 	slog.Info("starting rpc server", "slot", s.index, "cmd", cmd.String(), "libs", libDirs)
-	if err := cmd.Start(); err != nil {
+	c, err := w.startChild(cmd)
+	if err != nil {
 		return err
 	}
 
 	lastLine := w.readOutput(stdout, s)
-	err = cmd.Wait()
+	err = w.waitChild(c)
 	if err == nil {
 		err = errors.New("rpc server exited")
 	}
@@ -1136,7 +1165,7 @@ func (w *Worker) snapshot() cluster.WorkerStatus {
 		st.Runners[i].ID = publicRunnerID(st.Runners[i].ID)
 	}
 	if w.blobs != nil {
-		st.Features = []string{cluster.FeatureRunners}
+		st.Features = []string{cluster.FeatureRunners, cluster.FeatureSlotSave}
 		st.BlobCacheBytes = w.blobs.size()
 		st.BlobCacheDir = w.opts.BlobDir
 	}

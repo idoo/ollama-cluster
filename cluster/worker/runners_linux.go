@@ -8,14 +8,17 @@ import (
 	"syscall"
 )
 
-// setRunnerDeathSignal makes the kernel kill a runner when the worker
-// dies, so a killed worker leaves no llama-server holding the memory.
-func setRunnerDeathSignal(cmd *exec.Cmd) {
+// setChildProcAttr puts a child of the worker into a process group of its
+// own, so the worker can end it with whatever it started, and makes the
+// kernel kill it when the worker dies, so a killed worker leaves no RPC
+// server or llama-server holding a port or memory.
+func setChildProcAttr(cmd *exec.Cmd) {
 	attr := syscall.SysProcAttr{}
 	if cmd.SysProcAttr != nil {
 		// a copy: the attributes set up for llama-server are shared
 		attr = *cmd.SysProcAttr
 	}
+	attr.Setpgid = true
 	attr.Pdeathsig = syscall.SIGKILL
 	cmd.SysProcAttr = &attr
 }

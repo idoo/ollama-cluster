@@ -508,6 +508,32 @@ for example in the cluster image with the disk mounted.`,
   docker run --rm -v /mnt/dgx-data:/mnt/dgx-data --entrypoint /usr/bin/ollama \
     ollama-cluster:0.40.3-cluster cluster import /mnt/dgx-data/hf --to /mnt/dgx-data/models --yes`,
 	},
+	"llama": {
+		group: "machines",
+		long: `Stand in for llama.cpp's server for a program that starts the server
+itself (LM Studio scripts, evaluation tools, ...). Give it the same arguments after
+'--'. When there is one usable worker that runs models itself, is at least
+1.15 times as fast as this machine ('ollama cluster bench') and has the
+memory for the files, the model and its --lora adapters are uploaded to the
+worker once (by digest), the server runs there, and this command answers on
+--host:--port as the local server would: /health says "Loading model" until
+it is ready, then every request goes through, streaming. The server's log
+is copied to stdout. Otherwise, or when the worker fails to load the model,
+the server shipped with Ollama runs here with the arguments unchanged
+(--local or OLLAMA_CLUSTER_LOCAL_LLAMA for another binary).
+
+One line on stderr says where it runs and why. --where worker fails instead
+of running here; --where here never uses the worker (also
+OLLAMA_CLUSTER_WHERE). Flags that only concern the machine running the model
+(-ngl, -t, -tb, --mlock, --device) are left to the worker; a flag the worker
+does not take keeps the server here. SIGTERM stops the server on the worker
+and exits 0.
+
+--install <path> writes a script for programs that take the path of the
+server binary.`,
+		example: `  ollama cluster llama -- -m model.gguf -c 8192 --port 8080
+  ollama cluster llama --install ~/bin/cluster-llama`,
+	},
 }
 
 // applyHelp sets groups and long help, adds `help` to commands with

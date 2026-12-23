@@ -31,7 +31,30 @@ const (
 	// noBlobDir is the answer of the runner endpoints when the worker has
 	// no place for model files.
 	noBlobDir = "no blob directory: start the worker with --blob-dir"
+	// maxRunnerAdapters bounds the LoRA adapters of one runner; a program
+	// that starts llama-server itself sends a few hundred.
+	maxRunnerAdapters = 4096
+	// slotSaveDir, in the blob directory, holds a private directory per
+	// runner that asked for slot saving. It is no blob name, so the cache
+	// neither counts nor evicts it.
+	slotSaveDir = "slot-save"
 )
+
+// makeSlotDir makes a directory only this user can enter for the slot
+// files of one runner. llama-server accepts only plain file names there
+// (no separator, no "..", see fs_validate_filename), so slot save and
+// restore stay inside it.
+func (w *Worker) makeSlotDir() (string, error) {
+	parent := filepath.Join(w.opts.BlobDir, slotSaveDir)
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(parent, 0o700); err != nil {
+		return "", err
+	}
+	// MkdirTemp makes it with mode 0700
+	return os.MkdirTemp(parent, "runner-")
+}
 
 // hostGuard refuses requests whose Host is neither an IP address nor the
 // name the head uses. The status port has no authentication; a web page
@@ -159,6 +182,13 @@ func (w *Worker) killLeftoverRunners() {
 	if w.opts.BlobDir == "" {
 		return
 	}
+	// the slot files of runners a killed worker left are of no use: no
+	// runner of this worker runs yet
+	defer func() {
+		if err := os.RemoveAll(filepath.Join(w.opts.BlobDir, slotSaveDir)); err != nil {
+			slog.Warn("cannot remove leftover slot save directories", "error", err)
+		}
+	}()
 	path := filepath.Join(w.opts.BlobDir, runnerPidFile)
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {

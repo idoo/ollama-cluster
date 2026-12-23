@@ -27,6 +27,7 @@ import (
 
 const (
 	FeatureRunners        = "runners"
+	FeatureSlotSave       = "slot-save" // the worker honours RunnerStart.SlotSave
 	RunnerStarting        = "starting"
 	RunnerReady           = "ready"
 	RunnerExited          = "exited"
@@ -54,6 +55,10 @@ type RunnerStart struct {
 	Env          map[string]string `json:"env,omitempty"`       // keys must pass RunnerEnvAllowed
 	LeaseSeconds int               `json:"lease_seconds"`       // 0 = DefaultRunnerLease
 	Head         string            `json:"head"`                // hostname of the head, for status only
+	// SlotSave gives the runner a private directory of the worker as
+	// --slot-save-path, removed when the runner ends: llama-server refuses
+	// slot erase, save and restore without one.
+	SlotSave bool `json:"slot_save,omitempty"`
 }
 
 type RunnerInfo struct {
@@ -140,6 +145,29 @@ var runnerArgs = map[string]bool{
 	"--offline":           false,
 	// the head sends "--load-mode none" when the model asks not to use mmap
 	"--load-mode": true,
+	// sampling defaults and server switches a program that starts
+	// llama-server itself passes; none names a file, an address or a device.
+	// POST /props of --props only answers success in this llama.cpp, and
+	// POST /lora-adapters of --lora-init-without-apply sets the scales of
+	// the adapters loaded at start by id, never a path.
+	"--seed": true, "-s": true,
+	"--temp":                    true,
+	"--top-k":                   true,
+	"--top-p":                   true,
+	"--min-p":                   true,
+	"--repeat-penalty":          true,
+	"--repeat-last-n":           true,
+	"--presence-penalty":        true,
+	"--frequency-penalty":       true,
+	"--lora-init-without-apply": false,
+	"--metrics":                 false,
+	"--slots":                   false, "--no-slots": false,
+	"--props": false,
+	"-cb":     false, "--cont-batching": false,
+	"-nocb": false, "--no-cont-batching": false,
+	"--timeout": true, "-to": true,
+	"--alias": true, "-a": true,
+	"--threads-http": true,
 }
 
 // RunnerArgAllowed returns nil when every flag is on the allowlist; the

@@ -171,7 +171,7 @@ type runnerProc struct {
 
 // runLlamaServer runs llama-server from this build until it exits or ctx
 // ends, with the libraries the RPC server uses.
-func runLlamaServer(ctx context.Context, p *runnerProc) error {
+func (w *Worker) runLlamaServer(ctx context.Context, p *runnerProc) error {
 	exe, err := llm.FindLlamaCppBinary("llama-server")
 	if err != nil {
 		return fmt.Errorf("this Ollama build has no llama-server: %w", err)
@@ -180,7 +180,6 @@ func runLlamaServer(ctx context.Context, p *runnerProc) error {
 	cmd := exec.CommandContext(ctx, exe, p.args...)
 	cmd.WaitDelay = 5 * time.Second
 	llm.SetupLlamaServerCommandEnv(cmd, exe, libDirs, nil)
-	setRunnerDeathSignal(cmd)
 	if len(p.env) > 0 {
 		if cmd.Env == nil {
 			cmd.Env = os.Environ()
@@ -196,11 +195,12 @@ func runLlamaServer(ctx context.Context, p *runnerProc) error {
 	cmd.Stderr = out
 
 	slog.Info("starting runner", "cmd", cmd.String(), "libs", libDirs)
-	if err := cmd.Start(); err != nil {
+	c, err := w.startChild(cmd)
+	if err != nil {
 		return err
 	}
 	p.started(cmd.Process.Pid)
-	return cmd.Wait()
+	return w.waitChild(c)
 }
 
 // freeLocalPort asks the system for a port nothing listens on. Another
@@ -352,6 +352,13 @@ func (w *Worker) handleRunnerStart(rw http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// a caller may send a few hundred adapters; the cap only bounds the work of
+	// one request
+	if len(req.Adapters) > maxRunnerAdapters {
+		runnerError(rw, http.StatusBadRequest, fmt.Sprintf("%d adapters, at most %d are allowed", len(req.Adapters), maxRunnerAdapters))
+		return
+	}
+
 	// The files of the model, each with the flag that names it. Only blob
 	// refs come from the network; the paths are those of the cache.
 	type file struct{ flag, ref string }
@@ -403,6 +410,22 @@ func (w *Worker) handleRunnerStart(rw http.ResponseWriter, r *http.Request) {
 		runnerError(rw, http.StatusInternalServerError, err.Error())
 		return
 	}
+	var slotArgs []string
+	if req.SlotSave {
+		dir, err := w.makeSlotDir()
+		if err != nil {
+			releaseAll()
+			runnerError(rw, http.StatusServiceUnavailable, "no slot save directory: "+err.Error())
+			return
+		}
+		// the directory goes with the runner, however it ends
+		release = append(release, func() {
+			if err := os.RemoveAll(dir); err != nil {
+				slog.Warn("cannot remove the slot save directory of a runner", "dir", dir, "error", err)
+			}
+		})
+		slotArgs = []string{"--slot-save-path", dir}
+	}
 
 	args := append([]string{}, fileArgs[:2]...)
 	args = append(args, "--host", "127.0.0.1", "--port", strconv.Itoa(port), "-ngl", "999")
@@ -415,6 +438,7 @@ func (w *Worker) handleRunnerStart(rw http.ResponseWriter, r *http.Request) {
 		}
 	}
 	args = append(args, fileArgs[2:]...)
+	args = append(args, slotArgs...)
 	args = append(args, req.Args...)
 
 	// a runner whose head is gone must not hold the memory for long; the

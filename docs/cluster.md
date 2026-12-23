@@ -153,6 +153,8 @@ On a Mac the worker is a LaunchAgent (`com.ollama.cluster-worker`, log in `~/.ol
 sudo pmset -a sleep 0 disksleep 0
 ```
 
+However the worker ends (the service being stopped, `kill`, Ctrl-C), it stops its RPC servers and the models it runs before it leaves: each child is in a process group of its own, gets SIGTERM and after 5 s SIGKILL. A worker that was killed outright cannot do that; the next one finds an RPC server of the same build still listening on its port, stops it and says so in its log. Anything else on the port is left alone and named in the error.
+
 ### A worker without SSH
 
 `ollama cluster add` sets the worker up over SSH. A Mac that accepts no SSH (Remote Login off, a managed Mac) can still be a worker: start the worker there by hand and write it into `cluster.json` on the main Mac.
@@ -339,6 +341,7 @@ Linux backends: CUDA (NVIDIA, `nvidia-smi`), ROCm (AMD, `amd-smi` or `rocm-smi`)
 | `ollama cluster doctor [--fix]` | checks the container, locations, model links, worker, transport, firewall and the fallbacks of the last 24 h; `--fix` relinks models to the best copy |
 | `ollama cluster mv <model>... <location\|store>` | moves the files of rarely used models to another location and leaves links, so they free the fast disk and keep working; `store` brings them back ([Move models to another disk](#move-models-to-another-disk)) |
 | `ollama cluster bench <model>` | load time and the two llama-bench tests, pp512 (prompt processing) and tg128 (generation), on this machine alone, split, on the worker first and with tensor parallelism, cold and warm (warm: mean ± standard deviation of 3 runs); a model that cannot fit here alone is not tried here. `--only here,worker` compares the two machines and saves the result for the policy `auto` ([Where models go](#where-models-go)) |
+| `ollama cluster llama -- <llama-server arguments>` | stands in for llama.cpp's server for a program that starts the server itself: the server runs on the faster machine and answers on the local port ([Programs that start llama-server themselves](#programs-that-start-llama-server-themselves)) |
 | `ollama cluster upgrade [--image ...]` | after an update: recreates Ollama when its image tag points to a newer build and brings the workers to the same image; other settings (also the context limit) stay as they are |
 | `ollama cluster remove` | removes the worker, takes it out of the configuration and recreates the Ollama container exactly as it was before `add` |
 
@@ -412,6 +415,28 @@ A model that goes to one worker as a whole (the rule `worker` or the policy `wor
 - `OLLAMA_CLUSTER_NATIVE=0` in the environment of the main Ollama turns it off: models placed on the worker go through RPC.
 
 A model that does not fit on the worker is split as before, the worker filled first.
+
+### Programs that start llama-server themselves
+
+Not every model runs through Ollama. Tools that evaluate or edit models start llama.cpp's server themselves, with their own file and their own adapters, and keep it for hours. For them the worker is reachable through a stand-in:
+
+```
+ollama cluster llama -- --model model.gguf --lora a.gguf --lora b.gguf --port 8080 -c 8192 -np 8
+ollama cluster llama --install ~/bin/cluster-llama     # a script for programs that take the path of the server binary
+```
+
+It takes the arguments of llama-server after `--`. With one usable worker that runs models itself, counts as faster ([The faster machine first](#the-faster-machine-first)) and has memory for the files, it sends the model and its `--lora` adapters to the worker once (by digest; the adapters eight at a time), starts the server there and answers on `--host:--port` as a local server would: `/health` says `Loading model` until the server is ready, then every request goes through unchanged, streamed ones as they come, errors with their status and body. The server's log is copied to stdout. Otherwise, and when the worker fails to load the model, llama-server runs on this machine with the arguments exactly as given, in the same process (`--local <path>` or `OLLAMA_CLUSTER_LOCAL_LLAMA` name another binary than the one shipped with Ollama). One line on stderr says where it runs and why: `running on the cluster worker work: it generates 7.7 times as fast as this machine`, `running here: worker work was never compared with this machine ('ollama cluster bench')`. `--where worker` runs it on the worker whatever the comparison says and fails instead of running here; `--where here` never uses the worker (`OLLAMA_CLUSTER_WHERE`).
+
+What it does for the caller:
+
+- Arguments about the machine that runs the model (`-ngl`, `-t`, `-tb`, `--mlock`, `--device`) are left to the worker. `--slot-save-path` becomes a private directory on the worker, so `POST /slots/<n>?action=erase|save|restore` works; file names with a path are refused by llama-server itself. An argument the worker does not take keeps the server here.
+- `GET /lora-adapters` lists the adapters with the paths the caller passed, in its order, not with their names in the worker's cache; `/v1/models` names the model as the caller did.
+- SIGTERM stops the server on the worker and exits 0. A stand-in that is killed frees the worker by itself within 20 s.
+- The digest of a file is remembered by path, size and modification time, so a 28 GB model is read once.
+
+The worker's llama-server is the llama.cpp build of this package, not the caller's own, so numbers that depend on the exact build (top log-probabilities, greedy ties) can differ from a run on the caller's binary: keep one run on one of them.
+
+Measured with a worker on an M5 Max and the caller on an M1 Max (Thunderbolt): llama3.1:8b started through the stand-in was ready in 3 s (the file was already on the worker) and generated at 92.8 tok/s for one request and 264 tok/s for four at once, where the same model on the M1 Max gave 30; after SIGTERM the worker's memory was free at once, after SIGKILL within 28 s.
 
 ### The same model on both machines
 

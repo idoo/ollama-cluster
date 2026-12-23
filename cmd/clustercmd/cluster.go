@@ -64,6 +64,7 @@ Every command explains itself: 'ollama cluster <command> help' or
 		doctorCmd(),
 		upgradeCmd(),
 		benchCmd(),
+		llamaCmd(),
 		removeCmd(),
 		locationsCmd(),
 		pullCmd(),

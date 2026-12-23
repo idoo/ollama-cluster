@@ -7,12 +7,23 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
-// setRunnerDeathSignal does nothing here: only Linux kills a child when
-// its parent dies. The pid file covers a killed worker instead.
-func setRunnerDeathSignal(*exec.Cmd) {}
+// setChildProcAttr puts a child of the worker into a process group of its
+// own, so the worker can end it with whatever it started. Only Linux kills
+// a child when its parent dies; a killed worker's leftovers are found at its
+// next start instead.
+func setChildProcAttr(cmd *exec.Cmd) {
+	attr := syscall.SysProcAttr{}
+	if cmd.SysProcAttr != nil {
+		// a copy: the attributes set up for llama-server are shared
+		attr = *cmd.SysProcAttr
+	}
+	attr.Setpgid = true
+	cmd.SysProcAttr = &attr
+}
 
 // processCommand is the command line of a process as ps shows it, its
 // arguments joined by spaces.
