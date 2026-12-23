@@ -33,7 +33,6 @@ type fakeSide struct {
 	// tps is the decode rate a calibration and a finished request report; 0
 	// makes a calibration fail and a request report no metrics
 	tps         int
-	tpsLoaded   int // per stream, what a loaded calibration reports
 	calibration atomic.Int32
 	onCalibrate func() // runs while a calibration is in progress
 	startedMu   sync.Mutex
@@ -45,15 +44,12 @@ func (f *fakeSide) Load(context.Context, ml.SystemInfo, []ml.DeviceInfo, bool) (
 }
 
 func (f *fakeSide) Completion(ctx context.Context, req CompletionRequest, fn func(CompletionResponse)) error {
-	if req.Prompt == bothCalibrationPrompt || req.Prompt == bothCalibrationLoadedPrompt {
+	if req.Prompt == bothCalibrationPrompt {
 		f.calibration.Add(1)
 		if f.onCalibrate != nil {
 			f.onCalibrate()
 		}
 		tps := f.tps
-		if req.Prompt == bothCalibrationLoadedPrompt {
-			tps = f.tpsLoaded
-		}
 		if tps == 0 {
 			return errors.New("calibration failed")
 		}
@@ -342,12 +338,53 @@ func TestBothQueueOneSide(t *testing.T) {
 	}
 }
 
-// A side without its speeds gets nothing while the other is up.
+// A side whose calibration failed gets nothing while fewer than N wait and
+// the other side is up: N = 2, the worker takes 2, and of the 2 waiting the
+// tail has p = 1 < 2 ahead of it.
 func TestBothQueueUnmeasuredSide(t *testing.T) {
-	q := newQueueBench(t, 2, sideSpeeds{37, 0}, workerMac, true)
+	q := newQueueBench(t, 2, sideSpeeds{}, workerMac, true)
 	q.submit(t.Context(), 4)
 	if w, h, r := q.state(); w != 2 || h != 0 || r != 2 {
 		t.Errorf("waiting %d, here %d, worker %d; want 2, 0, 2", w, h, r)
+	}
+	// a fifth arrives: the tail has p = 2 = N ahead of it and runs here
+	q.submit(t.Context(), 1)
+	if w, h, r := q.state(); w != 2 || h != 1 || r != 2 {
+		t.Errorf("waiting %d, here %d, worker %d; want 2, 1, 2", w, h, r)
+	}
+}
+
+// Speeds alone only, the worker 422 and this Mac 167, N = 16: the loaded
+// speeds are derived as alone * 16^-0.35 = alone * 0.379: 160 and 63.3.
+// est(k) = alone * 0.379^(ln k / ln 16). The worker takes requests 1-14
+// (its 14th stream gets 167.6 > 167 alone here); the 15th goes here (163.6
+// on the worker < 167); the 16th goes to the worker (163.6 against 131.0 for
+// a second stream here): 15 on the worker, 1 here.
+func TestBothQueueDerivedLoaded(t *testing.T) {
+	q := newQueueBench(t, 16, sideSpeeds{167, 0}, sideSpeeds{422, 0}, true)
+	q.submit(t.Context(), 16)
+	if w, h, r := q.state(); w != 0 || h != 1 || r != 15 {
+		t.Errorf("waiting %d, here %d, worker %d; want 0, 1, 15", w, h, r)
+	}
+}
+
+// 32 at once with the same speeds: whatever runs here is what the tail rule
+// allows, so with the worker full the rule takes nothing more now.
+func TestBothQueueDerivedLoadedThirtyTwo(t *testing.T) {
+	q := newQueueBench(t, 16, sideSpeeds{167, 0}, sideSpeeds{422, 0}, true)
+	q.submit(t.Context(), 32)
+	b := q.b
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	w, h, r := len(b.queue), b.inflight[bothLocal], b.inflight[bothRemote]
+	if r != 16 || h+r+w != 32 {
+		t.Fatalf("waiting %d, here %d, worker %d", w, h, r)
+	}
+	if w > 0 && h < 16 && 1/b.est(bothLocal, h) < (float64(w-1)/16+1.5)/b.loadedSpeed(bothRemote) {
+		t.Errorf("here %d with %d waiting: the tail rule would take one more", h, w)
+	}
+	if h > 16 {
+		t.Errorf("here %d", h)
 	}
 }
 
@@ -398,13 +435,27 @@ func TestBothSpeedMeasured(t *testing.T) {
 		t.Errorf("blended speed alone %v, want %v", b.speedAlone[bothLocal], want)
 	}
 
-	// mixed: started alone, another started while it ran
+	// mixed: started alone, another started while it ran; the side already
+	// has a speed, which mixed requests do not change
+	b.mu.Lock()
+	b.recordSpeed(bothRemote, false, 90)
+	b.mu.Unlock()
 	first := start(bothRemote)
 	second := start(bothRemote)
 	b.done(first, 40, time.Second)
 	b.done(second, 40, time.Second)
-	if b.hasAlone[bothRemote] || b.hasLoaded[bothRemote] {
+	if b.speedAlone[bothRemote] != 90 || b.hasLoaded[bothRemote] {
 		t.Errorf("mixed requests fed a speed: alone %v loaded %v", b.speedAlone, b.speedLoaded)
+	}
+	// a side without a speed gets one from its first finished request
+	third, fourth := start(bothLocal), start(bothLocal)
+	b.mu.Lock()
+	b.forget(bothLocal)
+	b.mu.Unlock()
+	b.done(third, 40, time.Second)
+	b.done(fourth, 60, time.Second)
+	if !b.hasAlone[bothLocal] || b.speedAlone[bothLocal] != 40 {
+		t.Errorf("first request of an unmeasured side: alone %v", b.speedAlone)
 	}
 
 	// loaded: the side full at its start and at its finish
@@ -424,64 +475,63 @@ func TestBothSpeedMeasured(t *testing.T) {
 	}
 }
 
-// Both sides are calibrated once loaded, a restarted worker side again:
-// one generation alone and N at once (here N = 3, so 4 per side); a
-// calibration is not a request in flight.
+// Load returns only after both sides were calibrated, a failed calibration
+// leaving its side without a speed; a restarted worker side is calibrated
+// before it is offered to the queue.
 func TestBothCalibration(t *testing.T) {
 	old := bothRetryFirst
 	bothRetryFirst = 10 * time.Millisecond
 	t.Cleanup(func() { bothRetryFirst = old })
-	var b *bothRunner
-	// a calibration stream counts as running on its side
-	var uncounted atomic.Int32
-	notInFlight := func() {
-		b.mu.Lock()
-		if b.inflight[bothLocal]+b.inflight[bothRemote] == 0 {
-			uncounted.Add(1)
-		}
-		b.mu.Unlock()
+	release := make(chan struct{})
+	local := &fakeSide{tps: 0} // its calibration fails
+	remote := &fakeSide{tps: 92, onCalibrate: func() { <-release }}
+	fresh := &fakeSide{tps: 50}
+	b := newTestBoth(t, local, remote, func() (LlamaServer, error) { return fresh, nil })
+
+	loaded := make(chan error, 1)
+	go func() {
+		_, err := b.Load(t.Context(), ml.SystemInfo{}, nil, false)
+		loaded <- err
+	}()
+	select {
+	case <-loaded:
+		t.Fatal("Load returned before the worker's calibration did")
+	case <-time.After(50 * time.Millisecond):
 	}
-	local := &fakeSide{tps: 31, tpsLoaded: 12, onCalibrate: notInFlight}
-	remote := &fakeSide{tps: 92, tpsLoaded: 35, onCalibrate: notInFlight}
-	fresh := &fakeSide{tps: 50, tpsLoaded: 20, onCalibrate: notInFlight}
-	b = newTestBoth(t, local, remote, func() (LlamaServer, error) { return fresh, nil })
-	b.parallel = 3
-	measured := func(alone, loaded [2]float64) bool {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		return b.measured(bothLocal) && b.measured(bothRemote) && b.speedAlone == alone && b.speedLoaded == loaded
+	close(release)
+	if err := <-loaded; err != nil {
+		t.Fatalf("a failed calibration failed the load: %v", err)
 	}
-	waitFor := func(what string, ok func() bool) {
-		t.Helper()
-		deadline := time.Now().Add(2 * time.Second)
-		for !ok() {
-			if time.Now().After(deadline) {
-				b.mu.Lock()
-				defer b.mu.Unlock()
-				t.Fatalf("%s: alone %v loaded %v", what, b.speedAlone, b.speedLoaded)
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
+	b.mu.Lock()
+	measuredHere, measuredWorker, workerSpeed := b.measured(bothLocal), b.measured(bothRemote), b.speedAlone[bothRemote]
+	b.mu.Unlock()
+	if measuredHere || !measuredWorker || workerSpeed != 92 {
+		t.Errorf("after load: here %v, worker %v at %v", measuredHere, measuredWorker, workerSpeed)
+	}
+	if remote.calls.Load() != 0 || local.calls.Load() != 0 {
+		t.Error("a calibration counted as a request")
 	}
 
-	if b.measured(bothLocal) || b.measured(bothRemote) {
-		t.Fatal("measured before load")
-	}
-	if _, err := b.Load(t.Context(), ml.SystemInfo{}, nil, false); err != nil {
-		t.Fatal(err)
-	}
-	waitFor("calibration at load", func() bool { return measured([2]float64{31, 92}, [2]float64{12, 35}) })
-	if local.calibration.Load() != 4 || remote.calibration.Load() != 4 || local.calls.Load() != 0 || remote.calls.Load() != 0 {
-		t.Errorf("calibrations %d/%d, requests %d/%d", local.calibration.Load(), remote.calibration.Load(), local.calls.Load(), remote.calls.Load())
-	}
-
+	// the restarted worker side has its speed the moment it is offered
 	b.remoteDown(nil, errors.New("test"))
-	waitFor("calibration of the restarted worker side", func() bool { return measured([2]float64{31, 50}, [2]float64{12, 20}) })
-	if fresh.calibration.Load() != 4 || local.calibration.Load() != 4 {
-		t.Errorf("calibrations: restarted worker %d, here %d", fresh.calibration.Load(), local.calibration.Load())
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		b.mu.Lock()
+		up, measured, speed := b.remote == LlamaServer(fresh), b.measured(bothRemote), b.speedAlone[bothRemote]
+		b.mu.Unlock()
+		if up {
+			if !measured || speed != 50 {
+				t.Errorf("restarted worker side offered unmeasured (speed %v)", speed)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("worker side not started again")
+		}
+		time.Sleep(time.Millisecond)
 	}
-	if uncounted.Load() != 0 {
-		t.Errorf("%d calibration streams were not counted as running", uncounted.Load())
+	if fresh.calibration.Load() != 1 {
+		t.Errorf("restarted worker calibrated %d times", fresh.calibration.Load())
 	}
 }
 
@@ -530,7 +580,7 @@ func TestBothWorkerDiesMidLife(t *testing.T) {
 	t.Cleanup(func() { bothRetryFirst = old })
 	// this machine has no speed here, so the restarted worker side, once
 	// calibrated, takes the next request
-	fresh := &fakeSide{tps: 50, tpsLoaded: 50}
+	fresh := &fakeSide{tps: 50}
 	var starts atomic.Int32
 	local, remote := &fakeSide{}, &fakeSide{failGone: true}
 	b := newTestBoth(t, local, remote, func() (LlamaServer, error) {
@@ -644,38 +694,12 @@ func TestBothShortSampleIgnored(t *testing.T) {
 	}
 }
 
-// A request arriving while a side calibrates runs only in the slots the
-// calibration leaves, and the calibration sample is dropped.
-func TestBothRequestDuringCalibration(t *testing.T) {
+// A side without a speed serves the queue when the other side is down.
+func TestBothUnmeasuredSideAloneServes(t *testing.T) {
 	q := newQueueBench(t, 2, sideSpeeds{}, sideSpeeds{}, false)
-	calGate := make(chan struct{})
-	inCal := make(chan struct{}, 1)
-	q.local.tps = 30
-	q.local.onCalibrate = func() {
-		select {
-		case inCal <- struct{}{}:
-			<-calGate
-		default:
-		}
-	}
-	calibrated := make(chan struct{})
-	go func() {
-		defer close(calibrated)
-		q.b.calibrate()
-	}()
-	<-inCal
-	// the calibration holds one of the two slots: one request runs, one waits
 	q.submit(t.Context(), 2)
-	if w, h, _ := q.state(); w != 1 || h != 2 {
-		t.Errorf("waiting %d, running here %d (calibration included); want 1 and 2", w, h)
-	}
-	close(calGate)
-	<-calibrated
-	q.b.mu.Lock()
-	alone := q.b.hasAlone[bothLocal]
-	q.b.mu.Unlock()
-	if alone {
-		t.Error("the calibration sample taken beside a request was kept")
+	if _, h, _ := q.state(); h != 2 {
+		t.Errorf("here %d, want 2", h)
 	}
 }
 

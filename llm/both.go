@@ -31,16 +31,21 @@ var (
 	bothRetryMax   = 5 * time.Minute
 )
 
-// A side is calibrated once it is up by short greedy generations: one alone
-// and N at once. A side without both speeds gets no requests while the
-// other side is up, since a guess sent requests to a side several times
-// slower in a real run.
+// Each side is calibrated by one short greedy generation alone, on both
+// sides at once, before the composite reports that it runs, and a worker
+// side that was started again before it is offered to the queue. A side
+// whose calibration failed gets a speed from its first finished request.
 const (
-	bothCalibrationPrompt       = "Count from one to twenty in words, separated by commas: one, two,"
-	bothCalibrationLoadedPrompt = "Count from one to twenty in words, separated by commas: one, two, three,"
-	bothCalibrationTokens       = 24
-	bothCalibrationTimeout      = 2 * time.Minute
+	bothCalibrationPrompt  = "Count from one to twenty in words, separated by commas: one, two,"
+	bothCalibrationTokens  = 24
+	bothCalibrationTimeout = 2 * time.Minute
 )
+
+// bothLoadedExponent derives the per-stream speed with all N slots busy from
+// the speed alone until requests on a full side measured it: alone * N^-0.35.
+// Measured with N = 16 the ratio was 0.38-0.39 on an M5 Max and 0.32-0.35 on
+// an M1 Max.
+const bothLoadedExponent = -0.35
 
 // bothSpeedWeight is the weight of the newest request in the moving average
 // of a side's decode speed.
@@ -291,28 +296,17 @@ func (b *bothRunner) startMaintain() {
 	b.maintain.Do(func() { go b.maintainLoop() })
 }
 
-// maintainLoop calibrates the sides that have no speed and starts a worker
-// side that went down again, until the composite is closed. A failed
-// calibration is tried again with the next tick.
+// maintainLoop starts a worker side that went down again, until the
+// composite is closed.
 func (b *bothRunner) maintainLoop() {
 	for {
-		b.calibrate()
-
 		b.mu.Lock()
 		down := b.remote == nil && b.retrying
 		next := b.nextRetry
-		unmeasured := !b.measured(bothLocal) || (b.remote != nil && !b.measured(bothRemote))
 		b.mu.Unlock()
 		var tick <-chan time.Time
-		if down || unmeasured {
-			d := b.retryFirst
-			if down {
-				d = time.Until(next)
-				if unmeasured {
-					d = min(d, b.retryFirst)
-				}
-			}
-			tick = time.After(max(d, 0))
+		if down {
+			tick = time.After(max(time.Until(next), 0))
 		}
 		select {
 		case <-b.ctx.Done():
@@ -372,70 +366,60 @@ func (b *bothRunner) restartRemote() {
 		_ = r.Close()
 		return
 	}
-	// a new worker side has no speed until it is calibrated
+	b.mu.Unlock()
+	// calibrated before it is offered to the queue
+	alone, calErr := b.measureAlone(r)
+	b.mu.Lock()
+	if b.ctx.Err() != nil {
+		b.mu.Unlock()
+		_ = r.Close()
+		return
+	}
 	b.remote, b.retrying = r, false
 	b.forget(bothRemote)
 	b.retryDelay = b.retryFirst
+	if calErr == nil {
+		b.recordSpeed(bothRemote, false, alone)
+	}
 	b.schedule()
 	b.mu.Unlock()
 	slog.Info("the cluster worker side of a model on both machines serves again")
 }
 
-// calibrate measures the speeds of every side that is up, idle and lacks
-// them: one short greedy generation alone, then N at once, through the path
-// requests take. Its streams count as running on their side, so no request
-// runs beside them beyond the side's slots; a sample during which a request
-// started on the side is dropped and taken again at the next tick. Nobody
-// sees its output.
-func (b *bothRunner) calibrate() {
-	b.mu.Lock()
-	servers := [2]LlamaServer{b.local, b.remote}
-	need := [2]bool{!b.measured(bothLocal), servers[bothRemote] != nil && !b.measured(bothRemote)}
-	n := b.parallel
-	b.mu.Unlock()
-
+// measureAlone is the decode speed of one short greedy generation on a side
+// with nothing else running, through the path requests take. Nobody sees
+// its output.
+func (b *bothRunner) measureAlone(s LlamaServer) (float64, error) {
+	ctx, cancel := context.WithTimeout(b.ctx, bothCalibrationTimeout)
+	defer cancel()
 	opts := api.DefaultOptions()
 	opts.NumPredict = bothCalibrationTokens
 	opts.Temperature = 0
 	opts.TopK = 1
-	generate := func(ctx context.Context, s LlamaServer, prompt string) (float64, error) {
-		var count int
-		var d time.Duration
-		err := s.Completion(ctx, CompletionRequest{Prompt: prompt, Options: &opts}, func(r CompletionResponse) {
-			if r.Done {
-				count, d = r.EvalCount, r.EvalDuration
-			}
-		})
-		if err == nil && (count < bothCalibrationTokens || d <= 0) {
-			err = fmt.Errorf("%d tokens are too few to measure", count)
+	var count int
+	var d time.Duration
+	err := s.Completion(ctx, CompletionRequest{Prompt: bothCalibrationPrompt, Options: &opts}, func(r CompletionResponse) {
+		if r.Done {
+			count, d = r.EvalCount, r.EvalDuration
 		}
-		if err != nil {
-			return 0, err
-		}
-		return float64(count) / d.Seconds(), nil
+	})
+	if err == nil && (count < bothCalibrationTokens || d <= 0) {
+		err = fmt.Errorf("%d tokens are too few to measure", count)
 	}
-	current := func(side int, s LlamaServer) bool {
-		return (side == bothLocal && s == b.local) || (side == bothRemote && s == b.remote)
+	if err != nil {
+		return 0, err
 	}
-	// reserve takes k slots of an idle side; release gives them back and
-	// reports whether a request started there meanwhile
-	reserve := func(side int, s LlamaServer, k int) (uint64, bool) {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		if b.closed || !current(side, s) || b.inflight[side] != 0 {
-			return 0, false
-		}
-		b.inflight[side] += k
-		b.starts[side] += uint64(k)
-		return b.starts[side], true
-	}
-	release := func(side, k int, seq uint64) bool {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		b.inflight[side] -= k
-		b.schedule()
-		return b.starts[side] != seq
-	}
+	return float64(count) / d.Seconds(), nil
+}
+
+// calibrate measures the sides that have no speed yet, both at once, before
+// the composite reports that it runs. A failure leaves the side without a
+// speed and does not fail the load.
+func (b *bothRunner) calibrate() {
+	b.mu.Lock()
+	servers := [2]LlamaServer{b.local, b.remote}
+	need := [2]bool{!b.measured(bothLocal), servers[bothRemote] != nil && !b.measured(bothRemote)}
+	b.mu.Unlock()
 	var wg sync.WaitGroup
 	for side, s := range servers {
 		if !need[side] {
@@ -444,50 +428,16 @@ func (b *bothRunner) calibrate() {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ctx, cancel := context.WithTimeout(b.ctx, bothCalibrationTimeout)
-			defer cancel()
-			seq, ok := reserve(side, s, 1)
-			if !ok {
-				return
-			}
-			alone, err := generate(ctx, s, bothCalibrationPrompt)
-			if moved := release(side, 1, seq); err == nil && moved {
-				err = errors.New("a request started beside it")
-			}
-			var loaded float64
-			if err == nil {
-				if seq, ok = reserve(side, s, n); !ok {
-					return
-				}
-				rates := make([]float64, n)
-				errs := make([]error, n)
-				var all sync.WaitGroup
-				for i := range n {
-					all.Add(1)
-					go func() {
-						defer all.Done()
-						rates[i], errs[i] = generate(ctx, s, bothCalibrationLoadedPrompt)
-					}()
-				}
-				all.Wait()
-				err = errors.Join(errs...)
-				if moved := release(side, n, seq); err == nil && moved {
-					err = errors.New("a request started beside it")
-				}
-				for _, r := range rates {
-					loaded += r / float64(n)
-				}
-			}
+			alone, err := b.measureAlone(s)
 			if err != nil {
-				slog.Debug("calibrating a side of a model on both machines", "side", bothSideNames[side], "error", err)
+				slog.Warn("model on both machines: measuring "+bothSideNames[side]+" failed; it gets a speed from its first request", "error", err)
 				return
 			}
 			b.mu.Lock()
 			defer b.mu.Unlock()
 			// the worker side may have been replaced meanwhile
-			if current(side, s) {
+			if (side == bothLocal && s == b.local) || (side == bothRemote && s == b.remote) {
 				b.recordSpeed(side, false, alone)
-				b.recordSpeed(side, true, loaded)
 			}
 		}()
 	}
@@ -550,6 +500,7 @@ func (b *bothRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []
 	b.mu.Lock()
 	b.loaded, b.systemInfo, b.requireFull = true, systemInfo, requireFull
 	b.mu.Unlock()
+	b.calibrate()
 	b.startMaintain()
 	return slices.Concat(localIDs, remoteIDs), nil
 }
@@ -558,6 +509,7 @@ func (b *bothRunner) WaitUntilRunning(ctx context.Context) error {
 	if err := b.both(func(s LlamaServer, _ []ml.DeviceInfo) error { return s.WaitUntilRunning(ctx) }); err != nil {
 		return err
 	}
+	b.calibrate()
 	b.startMaintain()
 	return nil
 }
@@ -601,9 +553,19 @@ func sideEnded(s LlamaServer) bool {
 	return s.HasExited()
 }
 
-// measured reports whether the side has both speeds. Called with b.mu held.
+// measured reports whether the side has a speed. Called with b.mu held.
 func (b *bothRunner) measured(side int) bool {
-	return b.hasAlone[side] && b.hasLoaded[side]
+	return b.hasAlone[side]
+}
+
+// loadedSpeed is the per-stream speed of a side with all N slots busy:
+// measured on a full side, else derived from its speed alone. Called with
+// b.mu held.
+func (b *bothRunner) loadedSpeed(side int) float64 {
+	if b.hasLoaded[side] {
+		return b.speedLoaded[side]
+	}
+	return b.speedAlone[side] * math.Pow(float64(b.parallel), bothLoadedExponent)
 }
 
 // forget drops the speeds of a side, for a worker side that is new.
@@ -617,7 +579,7 @@ func (b *bothRunner) forget(side int) {
 // geometric interpolation in the log of the stream count, which follows
 // how per-stream speed falls as a batch grows. Called with b.mu held.
 func (b *bothRunner) est(side, c int) float64 {
-	alone, loaded := b.speedAlone[side], b.speedLoaded[side]
+	alone, loaded := b.speedAlone[side], b.loadedSpeed(side)
 	k := c + 1
 	switch {
 	case k <= 1:
@@ -632,7 +594,7 @@ func (b *bothRunner) est(side, c int) float64 {
 // loaded when the side is full. Called with b.mu held.
 func (b *bothRunner) next(side int) float64 {
 	if b.inflight[side] >= b.parallel {
-		return b.speedLoaded[side]
+		return b.loadedSpeed(side)
 	}
 	return b.est(side, b.inflight[side])
 }
@@ -712,16 +674,17 @@ func (b *bothRunner) schedule() {
 		b.assign(w, side)
 	}
 
-	only := -1
+	// a side without a speed is used only when the other is down, or for
+	// the tail of the queue when at least N requests wait ahead of it
+	only, spare := -1, -1
 	switch {
 	case localUp && remoteUp:
 		switch {
 		case b.measured(bothLocal) && b.measured(bothRemote):
 		case b.measured(bothLocal):
-			// a side without its speeds is not used while the other is up
-			only = bothLocal
+			only, spare = bothLocal, bothRemote
 		default:
-			only = bothRemote
+			only, spare = bothRemote, bothLocal
 		}
 	case localUp:
 		only = bothLocal
@@ -735,11 +698,15 @@ func (b *bothRunner) schedule() {
 			return
 		}
 		if only >= 0 {
-			if b.inflight[only] >= b.parallel {
-				return
+			if b.inflight[only] < b.parallel {
+				take(idx[0], only)
+				continue
 			}
-			take(idx[0], only)
-			continue
+			if spare >= 0 && b.inflight[spare] < b.parallel && len(idx)-1 >= b.parallel {
+				take(idx[len(idx)-1], spare)
+				continue
+			}
+			return
 		}
 		better := bothRemote
 		if b.next(bothLocal) > b.next(bothRemote) {
@@ -752,7 +719,7 @@ func (b *bothRunner) schedule() {
 		}
 		if b.inflight[other] < b.parallel {
 			p := float64(len(idx) - 1)
-			if 1/b.est(other, b.inflight[other]) < (p/n+1.5)/b.speedLoaded[better] {
+			if 1/b.est(other, b.inflight[other]) < (p/n+1.5)/b.loadedSpeed(better) {
 				take(idx[len(idx)-1], other)
 				continue
 			}
@@ -824,6 +791,10 @@ func (b *bothRunner) done(a bothAssignment, evalCount int, evalDuration time.Dur
 		case a.fullStart && fullEnd:
 			b.recordSpeed(side, true, tps)
 		}
+		// a side without a speed gets one from its first finished request
+		if !b.hasAlone[side] {
+			b.recordSpeed(side, false, tps)
+		}
 	}
 	b.schedule()
 }
@@ -839,15 +810,15 @@ func (b *bothRunner) recordSpeed(side int, loaded bool, tps float64) {
 		*speed = (1-bothSpeedWeight)*(*speed) + bothSpeedWeight*tps
 		return
 	}
-	was := b.measured(side)
 	*speed, *has = tps, true
-	if was || !b.measured(side) {
+	// with its speed the side may take waiting requests; the log tells at a
+	// glance whether the second machine is worth it
+	defer b.schedule()
+	if loaded {
+		slog.Info(fmt.Sprintf("model on both machines: %s generates at %.0f tok/s per stream with all %d slots busy", bothSideNames[side], tps, b.parallel))
 		return
 	}
-	// with its speeds the side may take waiting requests
-	defer b.schedule()
-	// tells at a glance whether the second machine is worth it
-	slog.Info(fmt.Sprintf("model on both machines: %s generates at %.0f tok/s alone, %.0f per stream with %d", bothSideNames[side], b.speedAlone[side], b.speedLoaded[side], b.parallel))
+	slog.Info(fmt.Sprintf("model on both machines: %s generates at %.0f tok/s", bothSideNames[side], tps))
 }
 
 // dispatch runs a generating request on the side the queue gives it. A
