@@ -111,7 +111,7 @@ func initCmd() *cobra.Command {
 				r.warn("GPU", "none, CPU only",
 					"No CUDA, ROCm, Metal or Vulkan device was found; models run on the CPU here.", "")
 			}
-			initLink(r, facts.Interfaces)
+			initLink(r, facts.Interfaces, facts.RDMAEnabled)
 
 			if facts.OS == "darwin" {
 				r.info("macOS", facts.OSVersion+" (RDMA over Thunderbolt needs macOS 26.2 and Thunderbolt 5 on both Macs)")
@@ -180,10 +180,10 @@ func addCmd() *cobra.Command {
 		},
 	}
 	f := cmd.Flags()
-	f.StringVar(&o.addr, "addr", "", "worker address on the direct cable (detected when empty)")
+	f.StringVar(&o.addr, "addr", "", "worker address on the cable (detected when empty)")
 	f.StringVar(&o.image, "image", "", "cluster image for Docker (default: the image of the running container)")
 	f.BoolVarP(&o.yes, "yes", "y", false, "do not ask before restarting Ollama")
-	f.BoolVar(&o.allowLAN, "allow-lan", false, "allow a worker on the local network instead of a direct cable (the RPC server has no authentication)")
+	f.BoolVar(&o.allowLAN, "allow-lan", false, "also use the local network: for a worker without a cable, and as the fallback while the cable is unplugged (the RPC server has no authentication)")
 	f.BoolVar(&o.keepNetwork, "keep-network", false, "keep the container network mode (RDMA may not work outside host networking)")
 	f.IntVar(&o.contextLength, "context", defaultContextLength, "OLLAMA_CONTEXT_LENGTH set when the container has none (0 leaves it unset)")
 	f.IntVar(&o.rpcPort, "rpc-port", cluster.DefaultRPCPort, "worker RPC port")
@@ -247,21 +247,6 @@ func runAdd(cmd *cobra.Command, target string, o addOptions) error {
 		fmt.Printf("  WARNING: %s has no GPU that llama.cpp can use; its share of a model is computed on its CPU.\n", name)
 	}
 
-	link, ok := findLink(localLinkInterfaces(), facts.Interfaces, o.addr, o.allowLAN)
-	if !ok {
-		if o.addr != "" {
-			return fmt.Errorf("address %s is not on a direct cable to this machine (no Thunderbolt or RDMA port on the same subnet on both ends). Use --allow-lan only if you accept an unauthenticated RPC port on your network. Nothing was changed", o.addr)
-		}
-		return errors.New("no direct cable between the machines: no Thunderbolt or QSFP/RDMA port on this machine shares a subnet with one on the worker. Connect the cable, give both ends an address on one subnet (e.g. 10.100.48.1 and .2) and run 'ollama cluster add' again, or pass --allow-lan for a worker on the local network. Nothing was changed")
-	}
-	if err := ping(ctx, link.Remote.Addr.String()); err != nil {
-		return fmt.Errorf("%s does not answer ping on the address %s; check the cable or network. Nothing was changed", name, link.Remote.Addr)
-	}
-	step("Link: %s (%s) <-> %s (%s), %s", link.Local.Addr, link.Local.Name, link.Remote.Addr, link.Remote.Name, link.Describe())
-	if advice := linkAdvice(link); advice != "" {
-		fmt.Printf("  Note: %s.\n", advice)
-	}
-
 	mode := o.mode
 	if facts.OS == "darwin" {
 		// macOS has no Docker GPU passthrough: Metal works only natively
@@ -280,19 +265,77 @@ func runAdd(cmd *cobra.Command, target string, o addOptions) error {
 		return errors.New("--mode docker needs the main Ollama in Docker (the worker runs the same image); use --mode native")
 	}
 
+	// The routes to the worker: the cable, the local network or both. The
+	// decision is made before anything changes.
+	plan, planOK := planCable(local, facts, m.config().Workers)
+	routes, err := chooseRoutes(routeInput{
+		pairs:    findLinks(local.Interfaces, facts.Interfaces, o.addr, o.allowLAN),
+		local:    local,
+		remote:   facts,
+		name:     name,
+		plan:     plan,
+		planOK:   planOK,
+		addr:     o.addr,
+		allowLAN: o.allowLAN,
+	})
+	if err != nil {
+		return err
+	}
+	// a failed add leaves no cable service it created behind
+	undoCable := func() {}
+	if routes.service {
+		undo, err := setUpCable(ctx, rm, name, plan, local, facts, &routes)
+		if err != nil {
+			return err
+		}
+		undoCable = undo
+	}
+	primary, up := routes.primary(), routes.up()
+	if err := pingWait(ctx, up.Remote.Addr.String(), 15*time.Second); err != nil {
+		undoCable()
+		return fmt.Errorf("%s does not answer ping on the address %s; check the cable or network. Nothing was changed", name, up.Remote.Addr)
+	}
+	if c := routes.cable; c != nil {
+		if routes.connected {
+			step("Cable: %s (%s) <-> %s (%s), %s", c.Local.Addr, c.Local.Name, c.Remote.Addr, c.Remote.Name, c.Describe())
+		} else {
+			step("Cable: %s <-> %s, not connected now", c.Local.Addr, c.Remote.Addr)
+		}
+	}
+	if l := routes.lan; l != nil {
+		note := ""
+		if routes.cable != nil {
+			note = " (used while the cable is unplugged)"
+		}
+		step("Local network: %s (%s) <-> %s (%s)%s", l.Local.Addr, l.Local.Name, l.Remote.Addr, l.Remote.Name, note)
+	}
+	if advice := linkAdvice(primary, local.RDMAEnabled && facts.RDMAEnabled); advice != "" {
+		fmt.Printf("  Note: %s.\n", advice)
+	}
+	// a cable already on the service of an earlier add keeps the record, so
+	// remove still deletes the service
+	onService := func(side netIf, service string) bool {
+		return routes.cable != nil && service != "" && side.Addr.String() == service
+	}
+	workerService := routes.service || onService(primary.Remote, facts.CableAddr)
+	headService := routes.service || onService(primary.Local, local.CableAddr)
+
 	w := cluster.Worker{
-		Name:       name,
-		SSH:        target,
-		Addr:       link.Remote.Addr.String(),
-		LocalAddr:  link.Local.Addr.String(),
-		RPCPort:    o.rpcPort,
-		StatusPort: o.statusPort,
-		Mode:       mode,
-		OS:         facts.OS,
-		Arch:       facts.Arch,
-		Cache:      o.cache,
-		MaxSlots:   o.maxSlots,
-		SlotIdle:   int(o.slotIdle / time.Second),
+		Name:         name,
+		SSH:          target,
+		Addr:         primary.Remote.Addr.String(),
+		LocalAddr:    primary.Local.Addr.String(),
+		Kind:         primary.Kind,
+		LAN:          routes.lanRoute(),
+		CableService: workerService,
+		RPCPort:      o.rpcPort,
+		StatusPort:   o.statusPort,
+		Mode:         mode,
+		OS:           facts.OS,
+		Arch:         facts.Arch,
+		Cache:        o.cache,
+		MaxSlots:     o.maxSlots,
+		SlotIdle:     int(o.slotIdle / time.Second),
 	}
 	if err := w.Validate(); err != nil {
 		return err
@@ -359,7 +402,11 @@ func runAdd(cmd *cobra.Command, target string, o addOptions) error {
 		return fmt.Errorf("cluster status after the restart: %w", err)
 	}
 	cfg := st.Config
-	cfg.Workers = slices.DeleteFunc(cfg.Workers, func(x cluster.Worker) bool { return x.Addr == w.Addr || x.SSH == w.SSH })
+	// an earlier entry for this machine, by SSH target or by any address
+	cfg.Workers = slices.DeleteFunc(cfg.Workers, func(x cluster.Worker) bool {
+		return x.SSH == w.SSH || slices.ContainsFunc(x.Addrs(), func(a string) bool { return slices.Contains(w.Addrs(), a) })
+	})
+	cfg.CableService = cfg.CableService || headService
 	cfg.Workers = append(cfg.Workers, w)
 	if err := m.api.saveConfig(ctx, &cfg); err != nil {
 		return fmt.Errorf("saving the cluster configuration: %w", err)
@@ -410,34 +457,202 @@ func majorOf(v string) string {
 	return major
 }
 
+// routeInput is what 'add' knows when it picks the routes to the worker.
+type routeInput struct {
+	pairs         []linkPair // findLinks: the links that are up now
+	local, remote *hostFacts
+	name          string    // the worker, for messages
+	plan          cablePlan // fixed cable addresses, valid when planOK
+	planOK        bool
+	addr          string // --addr
+	allowLAN      bool   // --allow-lan
+}
+
+// routeChoice is the routes 'add' gives the worker.
+type routeChoice struct {
+	cable, lan *linkPair
+
+	// service asks for the cable service with the planned addresses on both
+	// Macs.
+	service bool
+
+	// connected reports that the cable carries traffic now. With service set
+	// and a link on the cable, the fixed addresses still have to come up.
+	connected bool
+}
+
+// primary is the best route: the cable when there is one.
+func (c routeChoice) primary() linkPair {
+	if c.cable != nil {
+		return *c.cable
+	}
+	return *c.lan
+}
+
+// up is the route that works now: the local network while the cable is
+// unplugged.
+func (c routeChoice) up() linkPair {
+	if c.cable != nil && c.connected {
+		return *c.cable
+	}
+	return *c.lan
+}
+
+// lanRoute is the local network as the second route of a worker on a cable.
+func (c routeChoice) lanRoute() *cluster.Route {
+	if c.cable == nil || c.lan == nil {
+		return nil
+	}
+	r := c.lan.Route()
+	return &r
+}
+
+// chooseRoutes decides how this machine reaches the worker. A choice without
+// an error has a route that is up now: a connected cable or the local
+// network.
+func chooseRoutes(in routeInput) (routeChoice, error) {
+	var c routeChoice
+	for i, p := range in.pairs {
+		switch {
+		case p.Kind == cluster.RouteLAN:
+			if c.lan == nil {
+				c.lan = &in.pairs[i]
+			}
+		case i == 0:
+			c.cable = &in.pairs[i]
+		}
+	}
+	c.connected = c.cable != nil
+
+	// RDMA and fixed addresses stay as they are; the self-assigned 169.254
+	// addresses change after a reboot, so two Macs get the cable service
+	fixed := c.cable != nil && (c.cable.Kind == cluster.RouteRDMA || !selfAssigned(c.cable.Local.Addr) && !selfAssigned(c.cable.Remote.Addr))
+	// a detected pair proves the link whatever the ports report
+	linked := c.cable != nil || in.local.TBActive && in.remote.TBActive
+	if in.planOK && in.addr == "" && !fixed && (linked || c.lan != nil) {
+		c.service = true
+		c.connected = linked
+		if !linked {
+			// the addresses reach the port when the cable is plugged in
+			p := in.plan.pair()
+			c.cable = &p
+		}
+		return c, nil
+	}
+	if c.cable != nil || c.lan != nil {
+		return c, nil
+	}
+
+	lanHint := ", or pass --allow-lan to use the local network"
+	if in.allowLAN {
+		lanHint = "; the machines share no local network either"
+	}
+	l, r := in.local, in.remote
+	if l.OS == "darwin" && r.OS == "darwin" && l.TBBridge && r.TBBridge && !(l.TBActive && r.TBActive) {
+		side := in.name
+		switch {
+		case !l.TBActive && !r.TBActive:
+			side = "both Macs"
+		case !l.TBActive:
+			side = "this Mac"
+		}
+		return c, fmt.Errorf("no cable between the Macs: the Thunderbolt ports report no link on %s. Connect a Thunderbolt 3/4/5 or USB4 cable (a USB-C charging cable is USB 2.0 and carries no network) and run 'ollama cluster add' again%s. Nothing was changed", side, lanHint)
+	}
+	if in.addr != "" {
+		if in.allowLAN {
+			return c, fmt.Errorf("address %s is on no cable or local network this machine shares with the worker. Nothing was changed", in.addr)
+		}
+		return c, fmt.Errorf("address %s is not on a direct cable to this machine (no Thunderbolt or RDMA port on the same subnet on both ends). Pass --allow-lan to reach it over the local network only if you accept an unauthenticated RPC port there. Nothing was changed", in.addr)
+	}
+	return c, fmt.Errorf("no direct cable between the machines: no Thunderbolt or QSFP/RDMA port on this machine shares a subnet with one on the worker. Connect the cable, give both ends an address on one subnet (e.g. 10.100.48.1 and .2) and run 'ollama cluster add' again%s. Nothing was changed", lanHint)
+}
+
+// setUpCable gives the cable between two Macs its fixed addresses through
+// the cable service on both and, when the cable is connected, waits for them
+// and makes them the cable route. undo removes the services this call
+// created.
+func setUpCable(ctx context.Context, rm remote, name string, plan cablePlan, local, facts *hostFacts, c *routeChoice) (undo func(), err error) {
+	step("The cable gets fixed addresses, %s here and %s on %s, through a network service named %q on both Macs; 'ollama cluster remove' deletes it",
+		plan.Local, plan.Remote, name, cluster.CableService)
+	undo = func() {
+		// also after an interrupt: the services must not stay behind
+		ctx := context.WithoutCancel(ctx)
+		if facts.CableAddr == "" {
+			_ = removeCableService(ctx, rm.run)
+		}
+		if local.CableAddr == "" {
+			_ = removeCableService(ctx, localRunner)
+		}
+	}
+	if err := ensureCableService(ctx, rm.run, plan.Remote, plan.Mask); err != nil {
+		undo()
+		return nil, fmt.Errorf("%s: could not %w", name, err)
+	}
+	if err := ensureCableService(ctx, localRunner, plan.Local, plan.Mask); err != nil {
+		undo()
+		return nil, fmt.Errorf("this Mac: could not %w", err)
+	}
+
+	planned := plan.pair()
+	if !c.connected {
+		fmt.Println("  Note: the cable is not connected now. Plug a Thunderbolt 3/4/5 or USB4 cable between the Macs and models move to it at their next load; a USB-C charging cable is USB 2.0 and carries no network.")
+		return undo, nil
+	}
+	// the address appears a moment after the service is created
+	if pingWait(ctx, plan.Remote, 20*time.Second) == nil {
+		c.cable = &planned
+		return undo, nil
+	}
+	if ctx.Err() != nil {
+		undo()
+		return nil, ctx.Err()
+	}
+	fmt.Printf("  Note: the fixed addresses did not come up on the cable: %s does not answer on %s.\n", name, plan.Remote)
+	if c.cable != nil {
+		// the self-assigned pair still works
+		return undo, nil
+	}
+	if c.lan == nil {
+		undo()
+		return nil, fmt.Errorf("the Thunderbolt ports report a link, but %s does not answer on the cable address %s. Check the cable and run 'ollama cluster add' again, or pass --allow-lan to use the local network. Nothing was changed", name, plan.Remote)
+	}
+	c.cable, c.connected = &planned, false
+	return undo, nil
+}
+
+// waitWorker polls the worker over the best route that is up until it runs
+// and reports its devices.
 func waitWorker(ctx context.Context, w cluster.Worker, timeout time.Duration) (cluster.WorkerCheck, error) {
 	deadline := time.Now().Add(timeout)
-	var last cluster.WorkerCheck
 	for {
-		st, err := cluster.ProbeWorker(ctx, w)
-		if err == nil && st.Running && len(st.Devices) > 0 {
-			return cluster.WorkerCheck{Worker: w, Status: st, Usable: true}, nil
-		}
-		last = cluster.WorkerCheck{Worker: w, Status: st}
-		if err != nil {
-			last.Problem = err.Error()
-		} else if st.LastError != "" {
-			last.Problem = st.LastError
+		c := cluster.CheckWorker(ctx, w)
+		if st := c.Status; st != nil {
+			if st.Running && len(st.Devices) > 0 {
+				c.Usable = true
+				return c, nil
+			}
+			// the build is compared after the wait; here only the start counts
+			c.Problem = st.LastError
 		}
 		if time.Now().After(deadline) {
-			return last, fmt.Errorf("the worker did not start within %s: %s (see '%s' on the worker)", timeout, last.Problem, workerLogHint(w))
+			return c, fmt.Errorf("the worker did not start within %s: %s (see '%s' on the worker)", timeout, c.Problem, workerLogHint(w))
 		}
 		select {
 		case <-ctx.Done():
-			return last, ctx.Err()
+			return c, ctx.Err()
 		case <-time.After(2 * time.Second):
 		}
 	}
 }
 
+// workerArgs is the command line of the worker: it listens on the addresses
+// of all its routes, best first.
 func workerArgs(w cluster.Worker, cache bool) []string {
-	args := []string{"cluster", "worker", "--addr", w.Addr,
-		"--port", strconv.Itoa(w.RPCPort), "--status-port", strconv.Itoa(w.StatusPort)}
+	args := []string{"cluster", "worker"}
+	for _, a := range w.Addrs() {
+		args = append(args, "--addr", a)
+	}
+	args = append(args, "--port", strconv.Itoa(w.RPCPort), "--status-port", strconv.Itoa(w.StatusPort))
 	// upgrade passes false and keeps what add set
 	if cache || w.Cache {
 		args = append(args, "--cache")
@@ -505,7 +720,7 @@ func installDockerWorker(ctx context.Context, rm remote, m *mainOllama, w cluste
 	}
 	// a native worker from an earlier 'add --mode native' holds the ports
 	script := fmt.Sprintf("%s\ndocker rm -f %s >/dev/null 2>&1; %s", stopNativeWorkerScript("linux"), workerContainer, strings.Join(quoted, " "))
-	step("Starting the worker on %s (listens only on %s)", w.Label(), w.Addr)
+	step("Starting the worker on %s (listens only on %s)", w.Label(), strings.Join(w.Addrs(), ", "))
 	if _, err := rm.run(ctx, script); err != nil {
 		return fmt.Errorf("starting the worker container: %w", err)
 	}
@@ -683,7 +898,7 @@ func accelLine(f *hostFacts) (string, bool) {
 // initLink reports the direct cable 'init' can see: RDMA ports first, then
 // Thunderbolt ports with an address (TCP only). Neither is a problem, since a
 // worker on the local network works with --allow-lan.
-func initLink(r *report, ifs []netIf) {
+func initLink(r *report, ifs []netIf, rdmaOn bool) {
 	var rdma, tb []string
 	var advice string
 	for _, i := range ifs {
@@ -693,7 +908,7 @@ func initLink(r *report, ifs []netIf) {
 		case i.Port == portThunderbolt || i.Port == portBridge:
 			tb = append(tb, fmt.Sprintf("%s (%s)", i.Addr, i.Name))
 			if advice == "" {
-				advice = linkAdvice(linkPair{Local: i, Remote: i, Kind: linkDirect})
+				advice = linkAdvice(linkPair{Local: i, Remote: i, Kind: cluster.RouteDirect}, rdmaOn)
 			}
 		}
 	}
@@ -871,10 +1086,18 @@ func removeCmd() *cobra.Command {
 			for _, w := range cfg.Workers {
 				fmt.Printf("  - stop and remove the worker on %s and its firewall rule\n", w.Label())
 			}
+			for _, w := range cfg.Workers {
+				if w.CableService && w.SSH != "" {
+					fmt.Printf("  - delete the network service %q on %s\n", cluster.CableService, w.Label())
+				}
+			}
+			if cfg.CableService {
+				fmt.Printf("  - delete the network service %q on this Mac\n", cluster.CableService)
+			}
 			if st.Backup != "" && m.container != nil {
 				fmt.Printf("  - recreate the Ollama container %q from %s (image %s); Ollama stops for a few seconds\n", st.Container, st.Backup, st.OriginalImage)
 			}
-			if len(cfg.Workers) == 0 && st.Backup == "" {
+			if len(cfg.Workers) == 0 && st.Backup == "" && !cfg.CableService {
 				fmt.Println("  nothing: no worker is configured and no container backup exists")
 				return nil
 			}
@@ -895,14 +1118,32 @@ func removeCmd() *cobra.Command {
 					step("Worker on %s removed", w.Label())
 				}
 				removeFirewall(ctx, rm, w)
+				if w.CableService {
+					// last: the SSH session may run over the cable itself
+					if err := removeCableService(ctx, rm.run); err != nil {
+						cableServiceWarning(w.Label(), err)
+					} else {
+						step("Network service %q deleted on %s", cluster.CableService, w.Label())
+					}
+				}
 			}
 
-			if m.status != nil && len(cfg.Workers) > 0 {
+			changed := len(cfg.Workers) > 0
+			if cfg.CableService {
+				// every worker goes, so no cable needs the service here
+				if err := removeCableService(ctx, localRunner); err != nil {
+					cableServiceWarning("this Mac", err)
+				} else {
+					cfg.CableService, changed = false, true
+					step("Network service %q deleted here", cluster.CableService)
+				}
+			}
+			if m.status != nil && changed {
 				cfg.Workers = nil
 				if err := m.api.saveConfig(ctx, cfg); err != nil {
 					fmt.Printf("  WARNING: could not update the cluster configuration: %v\n", err)
 				} else {
-					step("Workers removed from the cluster configuration")
+					step("Cluster configuration updated")
 				}
 			}
 
@@ -943,6 +1184,12 @@ func removeCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVarP(&yes, "yes", "y", false, "do not ask for confirmation")
 	return cmd
+}
+
+// cableServiceWarning reports a cable service that could not be deleted with
+// the command that deletes it by hand; the rest of remove goes on.
+func cableServiceWarning(where string, err error) {
+	fmt.Printf("  WARNING: %s: could not %v. Delete it there by hand: networksetup -removenetworkservice %q\n", where, err, cluster.CableService)
 }
 
 // --- upgrade ----------------------------------------------------------------

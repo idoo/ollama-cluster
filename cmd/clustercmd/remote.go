@@ -12,6 +12,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
+
+	"github.com/ollama/ollama/cluster"
 )
 
 // remote runs commands on the worker machine over SSH. Authentication is the
@@ -137,13 +140,6 @@ type netIf struct {
 const (
 	portThunderbolt = "thunderbolt"
 	portBridge      = "bridge"
-)
-
-// Kinds of link between this machine and a worker, best first.
-const (
-	linkRDMA   = "rdma"   // a direct cable with RDMA on both ends
-	linkDirect = "direct" // a direct cable without RDMA (Thunderbolt, TCP)
-	linkLAN    = "lan"    // a shared local network, accepted only with --allow-lan
 )
 
 // localLinkInterfaces lists this machine's IPv4 interfaces with the same
@@ -331,44 +327,72 @@ func parseRemoteInterfaces(out string) []netIf {
 	return ifs
 }
 
-// linkPair is the link between this machine and the worker.
+// linkPair is one link between this machine and the worker.
 type linkPair struct {
 	Local  netIf
 	Remote netIf
-	Kind   string // linkRDMA, linkDirect or linkLAN
+	Kind   string // cluster.RouteRDMA, cluster.RouteDirect or cluster.RouteLAN
+}
+
+// Route is the link as the configuration records it.
+func (p linkPair) Route() cluster.Route {
+	return cluster.Route{Kind: p.Kind, Addr: p.Remote.Addr.String(), LocalAddr: p.Local.Addr.String()}
 }
 
 // Describe names the link for messages, e.g. "RDMA rocep1s0f0 <-> rocep1s0f0",
-// "Thunderbolt, TCP (no RDMA)" or "local network, no RDMA (--allow-lan)".
+// "Thunderbolt/USB4 cable, TCP" or "local network".
 func (p linkPair) Describe() string {
 	switch p.Kind {
-	case linkRDMA:
+	case cluster.RouteRDMA:
 		return "RDMA " + p.Local.RDMADev + " <-> " + p.Remote.RDMADev
-	case linkDirect:
-		return "Thunderbolt, TCP (no RDMA)"
+	case cluster.RouteDirect:
+		return "Thunderbolt/USB4 cable, TCP"
 	}
-	return "local network, no RDMA (--allow-lan)"
+	return "local network"
+}
+
+// selfAssigned reports a 169.254 address: the system picks it when nothing
+// else gives the port one, and picks another after a reboot.
+func selfAssigned(ip net.IP) bool {
+	return ip.IsLinkLocalUnicast()
 }
 
 // linkAdvice returns one sentence on how to make the link better or stable,
-// or "" when there is nothing to change.
-func linkAdvice(p linkPair) string {
-	if p.Local.Port == portBridge || p.Remote.Port == portBridge {
-		return "RDMA needs the address on the Thunderbolt port (enX): give 'Thunderbolt N' a static address and make Thunderbolt Bridge inactive"
+// or "" when there is nothing to change. rdma says that RDMA over
+// Thunderbolt is enabled on both ends: only then is the bridge in the way.
+func linkAdvice(p linkPair, rdma bool) string {
+	if p.Kind == cluster.RouteLAN {
+		return ""
 	}
-	linkLocal := &net.IPNet{IP: net.IPv4(169, 254, 0, 0), Mask: net.CIDRMask(16, 32)}
-	if linkLocal.Contains(p.Local.Addr) || linkLocal.Contains(p.Remote.Addr) {
-		return "the 169.254 address is self-assigned and changes after a reboot: set a static address on both ends"
+	if selfAssigned(p.Local.Addr) || selfAssigned(p.Remote.Addr) {
+		return "the 169.254 address of the cable is self-assigned and changes after a reboot: set a fixed address on both ends"
+	}
+	if rdma && (p.Local.Port == portBridge || p.Remote.Port == portBridge) {
+		return "the cable runs over Thunderbolt Bridge, which is TCP only: RDMA (Thunderbolt 5) needs a static address on the Thunderbolt port itself ('Thunderbolt N', enX) and Thunderbolt Bridge inactive"
 	}
 	return ""
 }
 
-// findLink matches local and remote interfaces on the same subnet. RDMA on
-// both ends is best, then a direct cable (Thunderbolt ports on both ends,
-// TCP); a shared LAN subnet is accepted only with allowLAN. wantAddr selects
-// the remote address.
-func findLink(local, remote []netIf, wantAddr string, allowLAN bool) (linkPair, bool) {
-	var rdma, direct, lan []linkPair
+// cableRank orders cable pairs, lower is better: RDMA, then a cable with
+// fixed addresses, then one on self-assigned addresses, which works now but
+// not after a reboot.
+func cableRank(p linkPair) int {
+	switch {
+	case p.Kind == cluster.RouteRDMA:
+		return 0
+	case selfAssigned(p.Local.Addr) || selfAssigned(p.Remote.Addr):
+		return 2
+	}
+	return 1
+}
+
+// findLinks matches local and remote interfaces on the same subnet and
+// returns the links to use, best first: at most one cable (RDMA on both
+// ends, else Thunderbolt/USB4 ports on both ends, TCP) and, with allowLAN,
+// at most one shared LAN subnet. wantAddr selects the remote address: the
+// cable with that address, else the LAN with it, and nothing else.
+func findLinks(local, remote []netIf, wantAddr string, allowLAN bool) []linkPair {
+	var cable, lan *linkPair
 	for _, r := range remote {
 		if wantAddr != "" && r.Addr.String() != wantAddr {
 			continue
@@ -380,35 +404,61 @@ func findLink(local, remote []netIf, wantAddr string, allowLAN bool) (linkPair, 
 			p := linkPair{Local: l, Remote: r}
 			switch {
 			case l.RDMADev != "" && r.RDMADev != "":
-				p.Kind = linkRDMA
-				rdma = append(rdma, p)
+				p.Kind = cluster.RouteRDMA
 			case l.Port != "" && r.Port != "":
-				p.Kind = linkDirect
-				direct = append(direct, p)
+				p.Kind = cluster.RouteDirect
 			default:
-				p.Kind = linkLAN
-				lan = append(lan, p)
+				p.Kind = cluster.RouteLAN
+				if lan == nil {
+					lan = &p
+				}
+				continue
+			}
+			if cable == nil || cableRank(p) < cableRank(*cable) {
+				cable = &p
 			}
 		}
 	}
-	switch {
-	case len(rdma) > 0:
-		return rdma[0], true
-	case len(direct) > 0:
-		return direct[0], true
-	case allowLAN && len(lan) > 0:
-		return lan[0], true
+	var links []linkPair
+	if cable != nil {
+		links = append(links, *cable)
+		if wantAddr != "" {
+			return links
+		}
 	}
-	return linkPair{}, false
+	if lan != nil && allowLAN {
+		links = append(links, *lan)
+	}
+	return links
 }
 
-// ping runs the system ping: it is exempt from macOS Local Network privacy,
-// a Go dial from a non-Terminal process is not. The timeout flag differs:
-// Linux -W is seconds, macOS -W is milliseconds and -t is the deadline.
+// ping runs the system ping once. The timeout flag differs: Linux -W is
+// seconds, macOS -W is milliseconds and -t is the deadline. On macOS it is
+// under Local Network privacy like any other program started from an app
+// without that permission.
 func ping(ctx context.Context, addr string) error {
 	args := []string{"-c", "1", "-W", "2", addr}
 	if runtime.GOOS == "darwin" {
 		args = []string{"-c", "1", "-t", "2", addr}
 	}
 	return exec.CommandContext(ctx, "ping", args...).Run()
+}
+
+// pingWait pings until the address answers or the time is up. Creating or
+// changing a network service makes macOS apply its network configuration
+// again, and the packets of the next seconds can get lost; the first one
+// after a quiet time on Wi-Fi too.
+func pingWait(ctx context.Context, addr string, wait time.Duration) error {
+	deadline := time.Now().Add(wait)
+	for {
+		err := ping(ctx, addr)
+		if err == nil || time.Now().After(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
 }

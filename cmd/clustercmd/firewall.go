@@ -3,8 +3,10 @@ package clustercmd
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -13,8 +15,8 @@ import (
 
 // Firewall states reported by firewallState.
 const (
-	fwPresent  = "present"  // the rule admits only this machine
-	fwOutdated = "outdated" // a rule from a version with one RPC server leaves ports open
+	fwPresent  = "present"  // the rule admits only this machine, on each of its routes
+	fwOutdated = "outdated" // a rule of an older setup admits other addresses or leaves ports open
 	fwAbsent   = "absent"   // no rule
 	fwUnknown  = "unknown"  // not checked: sudo on the worker asks for a password
 	// no firewall tool on the worker (iptables, nft or pfctl)
@@ -34,33 +36,15 @@ const (
 )
 
 const (
-	nftTable = "inet ollama_cluster"
-	pfAnchor = "com.apple/ollama-cluster"
+	iptablesChain = "OLLAMA_CLUSTER"
+	nftTable      = "inet ollama_cluster"
+	pfAnchor      = "com.apple/ollama-cluster"
+	pfTable       = "ollama_cluster"
 )
 
-// firewallRule admits only this machine to the worker ports: the RPC ports
-// of all slots, the ports the first of the two RPC servers of a model split
-// by tensors listens on for the second one (on all interfaces), and the
-// status port.
-func firewallRule(w cluster.Worker) string {
-	var ports []string
-	for _, p := range w.SlotPorts() {
-		ports = append(ports, strconv.Itoa(p))
-	}
-	for _, p := range w.SlotPorts() {
-		ports = append(ports, strconv.Itoa(p+cluster.TensorPortOffset))
-	}
-	ports = append(ports, strconv.Itoa(w.StatusPortNumber()))
-	return fmt.Sprintf("INPUT ! -i lo -p tcp -m multiport --dports %s ! -s %s -j DROP", strings.Join(ports, ","), shellQuote(w.LocalAddr))
-}
-
-// legacyFirewallRule is the rule of workers with one RPC server, which left
-// the tensor parallelism port open.
-func legacyFirewallRule(w cluster.Worker) string {
-	return fmt.Sprintf("INPUT ! -i lo -p tcp -m multiport --dports %d,%d ! -s %s -j DROP", w.RPCPort, w.StatusPort, shellQuote(w.LocalAddr))
-}
-
-// workerPorts are the ports firewallRule closes, in its order.
+// workerPorts are the ports the firewall closes: the RPC ports of all slots,
+// the ports the first of the two RPC servers of a model split by tensors
+// listens on for the second one (on all interfaces), and the status port.
 func workerPorts(w cluster.Worker) []int {
 	var ports []int
 	ports = append(ports, w.SlotPorts()...)
@@ -78,68 +62,169 @@ func joinPorts(ports []int, sep string) string {
 	return strings.Join(s, sep)
 }
 
-// nftRuleset is the one table the worker owns in nftables (Linux without
-// iptables). Adding first deletes it, so the command can be repeated.
-func nftRuleset(w cluster.Worker) string {
-	family := "ip"
-	if strings.Contains(w.LocalAddr, ":") {
-		family = "ip6"
+// firewallJump sends connections to the worker ports through the chain that
+// admits only this machine. A negated source (! -s) takes one address and a
+// worker has up to two routes, so the sources are rules of a chain instead.
+func firewallJump(w cluster.Worker) string {
+	return fmt.Sprintf("INPUT ! -i lo -p tcp -m multiport --dports %s -j %s", joinPorts(workerPorts(w), ","), iptablesChain)
+}
+
+// singleSourceRule is the iptables rule of versions where a worker had one
+// route: it admits src alone.
+func singleSourceRule(w cluster.Worker, src string) string {
+	return fmt.Sprintf("INPUT ! -i lo -p tcp -m multiport --dports %s ! -s %s -j DROP", joinPorts(workerPorts(w), ","), shellQuote(src))
+}
+
+// legacyFirewallRule is the rule of workers with one RPC server, which left
+// the tensor parallelism port open.
+func legacyFirewallRule(w cluster.Worker, src string) string {
+	return fmt.Sprintf("INPUT ! -i lo -p tcp -m multiport --dports %d,%d ! -s %s -j DROP", w.RPCPort, w.StatusPort, shellQuote(src))
+}
+
+// iptablesScript wraps the commands in one sh under sudo: sudo asks for the
+// password once, and the script does not depend on the login shell of the
+// worker. sbin is added because sudo may keep the PATH of a plain user.
+func iptablesScript(sudo, script string) string {
+	return sudo + " sh -c " + shellQuote("PATH=$PATH:/usr/sbin:/sbin; "+script)
+}
+
+// iptablesDropJumps deletes the jumps to the chain, all of them or all but
+// the first rule of INPUT that is one.
+func iptablesDropJumps(keepFirst bool) string {
+	sed := `sed "s/^-A/-D/"`
+	if keepFirst {
+		sed = `sed -e 1d -e "s/^-A/-D/"`
 	}
-	return fmt.Sprintf(`add table %[1]s; delete table %[1]s; table %[1]s { chain input { type filter hook input priority 0; policy accept; iifname != "lo" tcp dport { %[2]s } %[3]s saddr != %[4]s drop; }; }`,
-		nftTable, joinPorts(workerPorts(w), ", "), family, w.LocalAddr)
+	return `iptables -S INPUT 2>/dev/null | grep -e "-j ` + iptablesChain + `" | ` + sed + ` | while read -r r; do iptables $r </dev/null; done; `
 }
 
-// pfRule is the rule of the pf anchor on a macOS worker. The default
-// /etc/pf.conf evaluates every com.apple/* anchor.
-func pfRule(w cluster.Worker) string {
-	return fmt.Sprintf("block drop in quick on ! lo0 proto tcp from ! %s to any port { %s }", w.LocalAddr, joinPorts(workerPorts(w), ", "))
+// iptablesDropOld deletes the rules of older versions, which an older
+// version may have added for any of the addresses of this machine.
+func iptablesDropOld(w cluster.Worker) string {
+	var b strings.Builder
+	for _, a := range w.HeadAddrs() {
+		b.WriteString("iptables -D " + singleSourceRule(w, a) + " 2>/dev/null; ")
+		b.WriteString("iptables -D " + legacyFirewallRule(w, a) + " 2>/dev/null; ")
+	}
+	return b.String()
 }
 
-// firewallAddCommand adds the rule with the tool; sudo is "sudo" or "sudo -n".
+// iptablesAddCommand fills the chain with the addresses of this machine and
+// jumps to it for the worker ports. It can be repeated: the chain is
+// refilled, and jumps for other ports and the rules of older versions go
+// once the new jump is in place, so the ports are never left open.
+func iptablesAddCommand(w cluster.Worker, sudo string) string {
+	var b strings.Builder
+	b.WriteString("iptables -N " + iptablesChain + " 2>/dev/null; iptables -F " + iptablesChain)
+	for _, a := range w.HeadAddrs() {
+		b.WriteString(" && iptables -A " + iptablesChain + " -s " + shellQuote(a) + " -j RETURN")
+	}
+	b.WriteString(" && iptables -A " + iptablesChain + " -j DROP")
+	// -I puts the new jump first in INPUT, so every jump below it is stale
+	b.WriteString(" && iptables -I " + firewallJump(w))
+	b.WriteString(" && { " + iptablesDropJumps(true) + iptablesDropOld(w) + "true; }")
+	return iptablesScript(sudo, b.String())
+}
+
+// iptablesRemoveCommand deletes the chain with its jumps and the rules of
+// older versions; what is not there is skipped.
+func iptablesRemoveCommand(w cluster.Worker, sudo string) string {
+	return iptablesScript(sudo, "iptables -F "+iptablesChain+" 2>/dev/null; "+iptablesDropJumps(false)+
+		"iptables -X "+iptablesChain+" 2>/dev/null; "+iptablesDropOld(w)+"true")
+}
+
+// nftRuleset is the one table the worker owns in nftables (Linux without
+// iptables). Adding first deletes it, so the command can be repeated. A set
+// holds addresses of one family, so each family has its own rule.
+func nftRuleset(w cluster.Worker) string {
+	var v4, v6 []string
+	for _, a := range w.HeadAddrs() {
+		if strings.Contains(a, ":") {
+			v6 = append(v6, a)
+		} else {
+			v4 = append(v4, a)
+		}
+	}
+	var rules strings.Builder
+	for _, f := range []struct {
+		family string
+		addrs  []string
+	}{{"ip", v4}, {"ip6", v6}} {
+		if len(f.addrs) > 0 {
+			fmt.Fprintf(&rules, ` iifname != "lo" tcp dport { %s } %s saddr != { %s } drop;`, joinPorts(workerPorts(w), ", "), f.family, strings.Join(f.addrs, ", "))
+		}
+	}
+	return fmt.Sprintf(`add table %[1]s; delete table %[1]s; table %[1]s { chain input { type filter hook input priority 0; policy accept;%[2]s }; }`, nftTable, rules.String())
+}
+
+// pfRules are the lines of the pf anchor on a macOS worker. The default
+// /etc/pf.conf evaluates every com.apple/* anchor. The addresses are a
+// table: pf expands 'from ! { a, b }' into one rule per address, which
+// together block every source.
+func pfRules(w cluster.Worker) []string {
+	return []string{
+		fmt.Sprintf("table <%s> const { %s }", pfTable, strings.Join(w.HeadAddrs(), ", ")),
+		fmt.Sprintf("block drop in quick on ! lo0 proto tcp from ! <%s> to any port { %s }", pfTable, joinPorts(workerPorts(w), ", ")),
+	}
+}
+
+// firewallAddCommand adds the rule with the tool, replacing what an older
+// version added; sudo is "sudo" or "sudo -n".
 func firewallAddCommand(tool string, w cluster.Worker, sudo string) string {
 	switch tool {
 	case toolNft:
 		return sudo + " nft " + shellQuote(nftRuleset(w))
 	case toolPf:
-		return "echo " + shellQuote(pfRule(w)) + " | " + sudo + " pfctl -a " + pfAnchor + " -f - && " + sudo + " pfctl -E"
+		lines := pfRules(w)
+		return `printf '%s\n' ` + shellQuote(lines[0]) + " " + shellQuote(lines[1]) + " | " + sudo + " pfctl -a " + pfAnchor + " -f - && " + sudo + " pfctl -E"
 	}
-	return sudo + " iptables -I " + firewallRule(w)
+	return iptablesAddCommand(w, sudo)
 }
 
-// firewallRemoveCommand deletes the rule with the tool.
+// firewallRemoveCommand deletes the rule with the tool, in the current shape
+// and in the ones of older versions.
 func firewallRemoveCommand(tool string, w cluster.Worker, sudo string) string {
 	switch tool {
 	case toolNft:
 		return sudo + " nft delete table " + nftTable
 	case toolPf:
+		// the table is not persistent: it goes with the last rule that uses it
 		return sudo + " pfctl -a " + pfAnchor + " -F rules"
 	}
-	return sudo + " iptables -D " + firewallRule(w)
+	return iptablesRemoveCommand(w, sudo)
 }
 
-// firewallProbeScript prints tool=<name> and, for the tool, the rule check
-// followed by rc=<exit status>.
+// firewallProbeScript prints tool=<name> and, for the tool, what is
+// installed, each check followed by <key>=<exit status>.
 func firewallProbeScript(w cluster.Worker) string {
 	if w.System() == "darwin" {
 		return `PATH=$PATH:/sbin
 command -v pfctl >/dev/null 2>&1 || { echo tool=; exit 0; }
 echo tool=pfctl
-sudo -n pfctl -a ` + pfAnchor + ` -sr 2>&1; echo rc=$?`
+sudo -n pfctl -a ` + pfAnchor + ` -sr 2>&1; echo rc=$?
+sudo -n pfctl -a ` + pfAnchor + ` -t ` + pfTable + ` -T show 2>&1; echo table=$?`
+	}
+	var old strings.Builder
+	for _, a := range w.HeadAddrs() {
+		fmt.Fprintf(&old, "\n  sudo -n iptables -C %s 2>&1; echo old=$?", singleSourceRule(w, a))
+		fmt.Fprintf(&old, "\n  sudo -n iptables -C %s 2>&1; echo legacy=$?", legacyFirewallRule(w, a))
 	}
 	return fmt.Sprintf(`PATH=$PATH:/usr/sbin:/sbin
 if command -v iptables >/dev/null 2>&1; then
   echo tool=iptables
-  sudo -n iptables -C %s 2>&1; echo rc=$?
-  sudo -n iptables -C %s 2>&1; echo legacy=$?
+  sudo -n iptables -S %s 2>&1; echo chain=$?
+  sudo -n iptables -C %s 2>&1; echo rc=$?%s
 elif command -v nft >/dev/null 2>&1; then
   echo tool=nft
   sudo -n nft list table %s 2>&1; echo rc=$?
 else
   echo tool=
-fi`, firewallRule(w), legacyFirewallRule(w), nftTable)
+fi`, iptablesChain, firewallJump(w), old.String(), nftTable)
 }
 
-// parseFirewallProbe reads the output of firewallProbeScript.
+// parseFirewallProbe reads the output of firewallProbeScript. The rule is
+// present only when it admits exactly the addresses of this machine on the
+// routes to the worker and covers every worker port.
 func parseFirewallProbe(w cluster.Worker, out string) (tool, state string) {
 	tool = toolNone
 	for _, l := range strings.Split(out, "\n") {
@@ -154,31 +239,137 @@ func parseFirewallProbe(w cluster.Worker, out string) (tool, state string) {
 		return tool, fwUnsupported
 	case strings.Contains(out, "password") || strings.Contains(out, "sudo:"):
 		return tool, fwUnknown
-	case !strings.Contains(out, "rc=0"):
-		if tool == toolIptables && strings.Contains(out, "legacy=0") {
+	}
+	heads := w.HeadAddrs()
+	switch tool {
+	case toolIptables:
+		admitted, exact := chainSources(out)
+		jump, old := probeOK(out, "rc"), probeOK(out, "old")
+		switch {
+		case jump && exact && sameAddrs(admitted, heads):
+			return tool, fwPresent
+		case old && !jump && len(heads) == 1:
+			// the rule of a version with one route still admits the only
+			// address of this machine
+			return tool, fwPresent
+		case jump || old || probeOK(out, "chain") || probeOK(out, "legacy"):
 			return tool, fwOutdated
 		}
 		return tool, fwAbsent
-	}
-	switch tool {
-	case toolIptables:
-		return tool, fwPresent
 	case toolNft:
 		// nft lists the table in its own format: check the parts
-		if !strings.Contains(out, "drop") || !strings.Contains(out, "saddr != "+w.LocalAddr) || !allPorts(out, w, "") {
+		if !probeOK(out, "rc") {
+			return tool, fwAbsent
+		}
+		if !strings.Contains(out, "drop") || !sameAddrs(nftSources(out), heads) || !allPorts(out, w, "") {
 			return tool, fwOutdated
 		}
 		return tool, fwPresent
 	default:
 		// pfctl expands the port list into one rule per port
-		if !strings.Contains(out, "block drop in quick") || !strings.Contains(out, "from ! "+w.LocalAddr) {
+		if !probeOK(out, "rc") || !strings.Contains(out, "block drop in quick") {
 			return tool, fwAbsent
 		}
-		if !allPorts(out, w, "port = ") {
+		if !sameAddrs(pfSources(out), heads) || !allPorts(out, w, "port = ") {
 			return tool, fwOutdated
 		}
 		return tool, fwPresent
 	}
+}
+
+// probeOK reports whether the check named key ended with exit status 0.
+func probeOK(out, key string) bool {
+	for _, l := range strings.Split(out, "\n") {
+		if strings.TrimSpace(l) == key+"=0" {
+			return true
+		}
+	}
+	return false
+}
+
+// hostAddr drops the prefix length tools print after a single address.
+func hostAddr(a string) string {
+	return strings.TrimSuffix(strings.TrimSuffix(a, "/32"), "/128")
+}
+
+// sameAddrs reports whether a and b hold the same addresses.
+func sameAddrs(a, b []string) bool {
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(slices.Compact(a), slices.Compact(b))
+}
+
+// chainSources reads 'iptables -S' of the chain: the sources it admits, and
+// whether it holds nothing but those and the final DROP.
+func chainSources(out string) (addrs []string, exact bool) {
+	drops, other := false, false
+	for _, l := range strings.Split(out, "\n") {
+		rule, ok := strings.CutPrefix(strings.TrimSpace(l), "-A "+iptablesChain+" ")
+		if !ok {
+			continue
+		}
+		src, isSource := strings.CutPrefix(rule, "-s ")
+		src, isReturn := strings.CutSuffix(src, " -j RETURN")
+		switch {
+		case rule == "-j DROP":
+			drops = true
+		case isSource && isReturn:
+			addrs = append(addrs, hostAddr(src))
+		default:
+			other = true
+		}
+	}
+	return addrs, drops && !other
+}
+
+// nftSources are the addresses after 'saddr !=' in a listed table. nft
+// prints a set of one address without braces.
+func nftSources(out string) []string {
+	var addrs []string
+	for _, part := range strings.Split(out, "saddr != ")[1:] {
+		if set, ok := strings.CutPrefix(part, "{"); ok {
+			set, _, _ = strings.Cut(set, "}")
+			for _, a := range strings.Split(set, ",") {
+				addrs = append(addrs, strings.TrimSpace(a))
+			}
+		} else if f := strings.Fields(part); len(f) > 0 {
+			addrs = append(addrs, f[0])
+		}
+	}
+	return addrs
+}
+
+// pfSources are the addresses the listed rules of the anchor admit: the
+// content of the table (printed between rc= and table=) for rules that name
+// it, the address itself for the rule of a version with one route.
+func pfSources(out string) []string {
+	var addrs, table []string
+	named, inTable := false, false
+	for _, l := range strings.Split(out, "\n") {
+		l = strings.TrimSpace(l)
+		switch {
+		case strings.HasPrefix(l, "rc="):
+			inTable = true
+		case strings.HasPrefix(l, "table="):
+			inTable = false
+		case inTable:
+			if _, err := netip.ParseAddr(hostAddr(l)); err == nil {
+				table = append(table, hostAddr(l))
+			}
+		}
+		if _, src, ok := strings.Cut(l, "from ! "); ok {
+			if f := strings.Fields(src); len(f) > 0 && f[0] == "<"+pfTable+">" {
+				named = true
+			} else if len(f) > 0 {
+				addrs = append(addrs, f[0])
+			}
+		}
+	}
+	if named {
+		addrs = append(addrs, table...)
+	}
+	return addrs
 }
 
 func allPorts(out string, w cluster.Worker, prefix string) bool {
@@ -212,22 +403,40 @@ func firewallFixCommand(w cluster.Worker) string {
 	return firewallAddCommand(toolIptables, w, "sudo")
 }
 
+// listenAddrs names the addresses the worker listens on, each by the kind
+// of its route, for messages.
+func listenAddrs(w cluster.Worker) string {
+	var parts []string
+	for _, r := range w.Routes() {
+		switch r.Kind {
+		case cluster.RouteRDMA, cluster.RouteDirect:
+			parts = append(parts, "the cable address "+r.Addr)
+		case cluster.RouteLAN:
+			parts = append(parts, "the local network address "+r.Addr)
+		default:
+			parts = append(parts, "the address "+r.Addr)
+		}
+	}
+	return strings.Join(parts, " and ")
+}
+
 func ensureFirewall(ctx context.Context, rm remote, w cluster.Worker) {
-	if w.LocalAddr == "" {
+	heads := w.HeadAddrs()
+	if len(heads) == 0 {
 		return
 	}
+	admitted := strings.Join(heads, " and ")
 	tool, state := firewallProbe(ctx, rm, w)
 	switch state {
 	case fwPresent:
-		step("Firewall on %s already admits only %s to the worker ports", w.Label(), w.LocalAddr)
+		step("Firewall on %s already admits only %s to the worker ports", w.Label(), admitted)
 		return
 	case fwUnsupported:
-		fmt.Printf("  WARNING: no firewall tool (iptables, nft or pfctl) on %s. The worker listens only on the cable address %s; any host on that link can use it.\n", w.Label(), w.Addr)
+		fmt.Printf("  WARNING: no firewall tool (iptables, nft or pfctl) on %s. The worker listens only on %s; any host that can reach it there can use it.\n", w.Label(), listenAddrs(w))
 		return
 	case fwAbsent, fwOutdated:
 		if _, err := rm.run(ctx, firewallAddCommand(tool, w, "sudo -n")); err == nil {
-			step("Firewall on %s: worker ports open only to %s", w.Label(), w.LocalAddr)
-			dropLegacyFirewall(ctx, rm, tool, w)
+			step("Firewall on %s: worker ports open only to %s", w.Label(), admitted)
 			return
 		}
 	}
@@ -240,46 +449,29 @@ func ensureFirewall(ctx context.Context, rm remote, w cluster.Worker) {
 
 	cmdline := firewallAddCommand(tool, w, "sudo")
 	if interactive() {
-		fmt.Printf("  The RPC server has no authentication. A firewall rule on %s will admit only %s.\n  This needs sudo on %s once (the rule does not survive a reboot; 'ollama cluster doctor' checks it).\n", w.Label(), w.LocalAddr, w.Label())
+		fmt.Printf("  The RPC server has no authentication. A firewall rule on %s will admit only %s.\n  This needs sudo on %s once (the rule does not survive a reboot; 'ollama cluster doctor' checks it).\n", w.Label(), admitted, w.Label())
 		if confirm("  Add the rule now?", true) {
 			if err := rm.runTTY(ctx, cmdline); err == nil {
-				step("Firewall on %s: worker ports open only to %s", w.Label(), w.LocalAddr)
+				step("Firewall on %s: worker ports open only to %s", w.Label(), admitted)
 				return
 			}
 		}
 	}
-	fmt.Printf("  WARNING: no firewall rule on %s. The worker listens only on the cable address %s; to also block other hosts run there:\n    %s\n", w.Label(), w.Addr, cmdline)
+	fmt.Printf("  WARNING: no firewall rule on %s. The worker listens only on %s; to also block other hosts run there:\n    %s\n", w.Label(), listenAddrs(w), cmdline)
 }
 
-// dropLegacyFirewall removes the iptables rule of a worker with one RPC
-// server once the current rule covers its ports.
-func dropLegacyFirewall(ctx context.Context, rm remote, tool string, w cluster.Worker) {
-	if tool != toolIptables {
-		return
-	}
-	if legacy := legacyFirewallRule(w); legacy != firewallRule(w) {
-		_, _ = rm.run(ctx, "sudo -n iptables -D "+legacy+" 2>/dev/null; true")
-	}
-}
-
-// removeFirewall deletes the rule of a worker that is being removed, asking
-// for the sudo password there when needed.
+// removeFirewall deletes the rule of a worker that is being removed, in the
+// current shape and in the ones of older versions, asking for the sudo
+// password there when needed.
 func removeFirewall(ctx context.Context, rm remote, w cluster.Worker) {
-	if w.LocalAddr == "" {
+	if len(w.HeadAddrs()) == 0 {
 		return
 	}
 	tool, state := firewallProbe(ctx, rm, w)
 	switch state {
-	case fwPresent:
+	case fwPresent, fwOutdated:
 		if _, err := rm.run(ctx, firewallRemoveCommand(tool, w, "sudo -n")); err == nil {
 			step("Firewall rule on %s removed", w.Label())
-		}
-		dropLegacyFirewall(ctx, rm, tool, w)
-	case fwOutdated:
-		if tool == toolIptables {
-			dropLegacyFirewall(ctx, rm, tool, w)
-		} else {
-			_, _ = rm.run(ctx, firewallRemoveCommand(tool, w, "sudo -n"))
 		}
 	case fwUnknown:
 		if tool == toolNone {

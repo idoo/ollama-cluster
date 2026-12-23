@@ -10,10 +10,10 @@ import (
 func TestFirewallRuleCoversSlots(t *testing.T) {
 	w := cluster.Worker{Addr: "10.100.48.2", LocalAddr: "10.100.48.1", RPCPort: 50052, StatusPort: 50053}
 	want := "INPUT ! -i lo -p tcp -m multiport --dports 50052,50054,50055,51052,51054,51055,50053 ! -s 10.100.48.1 -j DROP"
-	if got := firewallRule(w); got != want {
+	if got := singleSourceRule(w, "10.100.48.1"); got != want {
 		t.Fatalf("got  %s\nwant %s", got, want)
 	}
-	if got := legacyFirewallRule(w); got != "INPUT ! -i lo -p tcp -m multiport --dports 50052,50053 ! -s 10.100.48.1 -j DROP" {
+	if got := legacyFirewallRule(w, "10.100.48.1"); got != "INPUT ! -i lo -p tcp -m multiport --dports 50052,50053 ! -s 10.100.48.1 -j DROP" {
 		t.Fatalf("legacy rule %s", got)
 	}
 
@@ -40,6 +40,19 @@ func TestWorkerArgsSlots(t *testing.T) {
 	}
 	if i := slices.Index(args, "--slot-idle"); i < 0 || args[i+1] != "10m0s" {
 		t.Fatalf("slot idle: %v", args)
+	}
+
+	// the worker listens on the cable and on the local network, cable first
+	w.LAN = &cluster.Route{Kind: cluster.RouteLAN, Addr: "192.168.1.20", LocalAddr: "192.168.1.10"}
+	var addrs []string
+	args = workerArgs(w, false)
+	for i, a := range args {
+		if a == "--addr" {
+			addrs = append(addrs, args[i+1])
+		}
+	}
+	if !slices.Equal(addrs, []string{"10.100.48.2", "192.168.1.20"}) {
+		t.Fatalf("addresses: %v", args)
 	}
 }
 

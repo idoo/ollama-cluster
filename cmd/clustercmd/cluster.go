@@ -88,7 +88,7 @@ func workerCmd() *cobra.Command {
 			return worker.Run(cmd.Context(), opts)
 		},
 	}
-	cmd.Flags().StringVar(&opts.Addr, "addr", "", "direct-link address to listen on")
+	cmd.Flags().StringArrayVar(&opts.Addrs, "addr", nil, "address to listen on, one per route to the main Ollama, best first (repeat the flag)")
 	cmd.Flags().IntVar(&opts.RPCPort, "port", cluster.DefaultRPCPort, "RPC port")
 	cmd.Flags().IntVar(&opts.StatusPort, "status-port", cluster.DefaultStatusPort, "status port")
 	cmd.Flags().BoolVar(&opts.Cache, "cache", false, "enable the RPC tensor cache")

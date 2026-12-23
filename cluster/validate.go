@@ -39,6 +39,23 @@ func (w Worker) Validate() error {
 	if w.LocalAddr != "" && net.ParseIP(w.LocalAddr) == nil {
 		return fmt.Errorf("worker %s: local_addr must be an IP address, got %q", label, w.LocalAddr)
 	}
+	switch w.Kind {
+	case "", RouteRDMA, RouteDirect, RouteLAN:
+	default:
+		return fmt.Errorf("worker %s: link must be %s, %s or %s, got %q", label, RouteRDMA, RouteDirect, RouteLAN, w.Kind)
+	}
+	if w.LAN != nil {
+		ip := net.ParseIP(w.LAN.Addr)
+		if ip == nil || ip.IsUnspecified() || ip.IsMulticast() {
+			return fmt.Errorf("worker %s: lan addr must be the IP address of the worker on the local network, got %q", label, w.LAN.Addr)
+		}
+		if ip.Equal(net.ParseIP(w.Addr)) {
+			return fmt.Errorf("worker %s: lan addr must differ from addr %s", label, w.Addr)
+		}
+		if w.LAN.LocalAddr != "" && net.ParseIP(w.LAN.LocalAddr) == nil {
+			return fmt.Errorf("worker %s: lan local_addr must be an IP address, got %q", label, w.LAN.LocalAddr)
+		}
+	}
 	for _, p := range []int{w.RPCPort, w.StatusPort} {
 		if p < 0 || p > 65535 {
 			return fmt.Errorf("worker %s: port %d is out of range", label, p)

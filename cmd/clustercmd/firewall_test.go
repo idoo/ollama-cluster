@@ -10,61 +10,159 @@ import (
 
 var fwWorker = cluster.Worker{Addr: "10.100.48.2", LocalAddr: "10.100.48.1", RPCPort: 50052, StatusPort: 50053}
 
-func TestFirewallRulesListPorts(t *testing.T) {
+// fwTwo has a cable and the local network.
+var fwTwo = cluster.Worker{Addr: "10.100.48.2", LocalAddr: "10.100.48.1", Kind: cluster.RouteDirect, RPCPort: 50052, StatusPort: 50053,
+	LAN: &cluster.Route{Addr: "192.168.1.20", LocalAddr: "192.168.1.10"}}
+
+const fwPorts = "50052, 50054, 50055, 51052, 51054, 51055, 50053"
+
+func TestFirewallRules(t *testing.T) {
 	ports := []int{50052, 50054, 50055, 51052, 51054, 51055, 50053}
 	if got := workerPorts(fwWorker); joinPorts(got, ",") != joinPorts(ports, ",") {
 		t.Fatalf("ports %v", got)
 	}
+
 	nft := nftRuleset(fwWorker)
-	if !strings.Contains(nft, "tcp dport { 50052, 50054, 50055, 51052, 51054, 51055, 50053 } ip saddr != 10.100.48.1 drop") ||
+	if !strings.Contains(nft, "tcp dport { "+fwPorts+" } ip saddr != { 10.100.48.1 } drop") ||
 		!strings.HasPrefix(nft, "add table inet ollama_cluster; delete table inet ollama_cluster; ") {
-		t.Errorf("nft: %s", nft)
+		t.Errorf("nft one: %s", nft)
 	}
-	pf := pfRule(fwWorker)
-	if pf != "block drop in quick on ! lo0 proto tcp from ! 10.100.48.1 to any port { 50052, 50054, 50055, 51052, 51054, 51055, 50053 }" {
-		t.Errorf("pf: %s", pf)
+	if nft := nftRuleset(fwTwo); !strings.Contains(nft, "ip saddr != { 10.100.48.1, 192.168.1.10 } drop") || strings.Count(nft, "drop") != 1 {
+		t.Errorf("nft two: %s", nft)
 	}
-	mac := fwWorker
+	v6 := fwTwo
+	v6.LAN = &cluster.Route{Addr: "fd00::2", LocalAddr: "fd00::1"}
+	if nft := nftRuleset(v6); !strings.Contains(nft, "ip saddr != { 10.100.48.1 } drop") || !strings.Contains(nft, "ip6 saddr != { fd00::1 } drop") {
+		t.Errorf("nft mixed families: %s", nft)
+	}
+
+	pfOne, pfTwo := pfRules(fwWorker), pfRules(fwTwo)
+	block := "block drop in quick on ! lo0 proto tcp from ! <ollama_cluster> to any port { " + fwPorts + " }"
+	if pfOne[0] != "table <ollama_cluster> const { 10.100.48.1 }" || pfOne[1] != block {
+		t.Errorf("pf one: %q", pfOne)
+	}
+	if pfTwo[0] != "table <ollama_cluster> const { 10.100.48.1, 192.168.1.10 }" || pfTwo[1] != block {
+		t.Errorf("pf two: %q", pfTwo)
+	}
+	mac := fwTwo
 	mac.OS = "darwin"
-	if got := firewallFixCommand(mac); got != "echo '"+pf+"' | sudo pfctl -a com.apple/ollama-cluster -f - && sudo pfctl -E" {
+	if got := firewallFixCommand(mac); got != `printf '%s\n' '`+pfTwo[0]+`' '`+block+`' | sudo pfctl -a com.apple/ollama-cluster -f - && sudo pfctl -E` {
 		t.Errorf("darwin fix: %s", got)
 	}
-	if got := firewallFixCommand(fwWorker); got != "sudo iptables -I "+firewallRule(fwWorker) {
-		t.Errorf("linux fix: %s", got)
+
+	jump := "iptables -I INPUT ! -i lo -p tcp -m multiport --dports 50052,50054,50055,51052,51054,51055,50053 -j OLLAMA_CLUSTER"
+	one := firewallFixCommand(fwWorker)
+	if !strings.HasPrefix(one, "sudo sh -c '") || !strings.Contains(one, "-A OLLAMA_CLUSTER -s 10.100.48.1 -j RETURN && iptables -A OLLAMA_CLUSTER -j DROP && "+jump) {
+		t.Errorf("iptables one: %s", one)
+	}
+	two := firewallAddCommand(toolIptables, fwTwo, "sudo -n")
+	if !strings.Contains(two, "-A OLLAMA_CLUSTER -s 10.100.48.1 -j RETURN && iptables -A OLLAMA_CLUSTER -s 192.168.1.10 -j RETURN && iptables -A OLLAMA_CLUSTER -j DROP && "+jump) {
+		t.Errorf("iptables two: %s", two)
+	}
+	// installing replaces the rule an older version added for either address
+	for _, a := range []string{"10.100.48.1", "192.168.1.10"} {
+		if !strings.Contains(two, "iptables -D "+singleSourceRule(fwTwo, a)) || !strings.Contains(two, "iptables -D "+legacyFirewallRule(fwTwo, a)) {
+			t.Errorf("iptables two keeps the old rule of %s: %s", a, two)
+		}
+	}
+}
+
+func TestFirewallRemoveCoversAllShapes(t *testing.T) {
+	rm := firewallRemoveCommand(toolIptables, fwTwo, "sudo -n")
+	for _, want := range []string{
+		"iptables -F OLLAMA_CLUSTER", "iptables -X OLLAMA_CLUSTER", `grep -e "-j OLLAMA_CLUSTER"`,
+		"iptables -D " + singleSourceRule(fwTwo, "10.100.48.1"), "iptables -D " + singleSourceRule(fwTwo, "192.168.1.10"),
+		"iptables -D " + legacyFirewallRule(fwTwo, "10.100.48.1"), "iptables -D " + legacyFirewallRule(fwTwo, "192.168.1.10"),
+	} {
+		if !strings.Contains(rm, want) {
+			t.Errorf("iptables remove lacks %q: %s", want, rm)
+		}
+	}
+	if strings.Contains(rm, "sed -e 1d") {
+		t.Errorf("iptables remove keeps a jump: %s", rm)
+	}
+	// nft and pf replace their table or anchor whole, whatever shape it had
+	if got := firewallRemoveCommand(toolNft, fwTwo, "sudo"); got != "sudo nft delete table inet ollama_cluster" {
+		t.Errorf("nft remove: %s", got)
+	}
+	if got := firewallRemoveCommand(toolPf, fwTwo, "sudo"); got != "sudo pfctl -a com.apple/ollama-cluster -F rules" {
+		t.Errorf("pf remove: %s", got)
 	}
 }
 
 func TestFirewallProbe(t *testing.T) {
-	mac := fwWorker
-	mac.OS = "darwin"
-	// pfctl -sr lists one rule per port
-	var pfOut strings.Builder
-	pfOut.WriteString("tool=pfctl\n")
-	for _, p := range workerPorts(mac) {
-		pfOut.WriteString("block drop in quick on ! lo0 inet proto tcp from ! 10.100.48.1 to any port = " + strconv.Itoa(p) + "\n")
+	mac, macTwo := fwWorker, fwTwo
+	mac.OS, macTwo.OS = "darwin", "darwin"
+	pfList := func(src string, table ...string) string {
+		var b strings.Builder
+		b.WriteString("tool=pfctl\n")
+		for _, p := range workerPorts(mac) {
+			b.WriteString("block drop in quick on ! lo0 inet proto tcp from ! " + src + " to any port = " + strconv.Itoa(p) + "\n")
+		}
+		b.WriteString("rc=0\n")
+		if len(table) == 0 {
+			b.WriteString("pfctl: Table does not exist.\ntable=1\n")
+		} else {
+			for _, a := range table {
+				b.WriteString("   " + a + "\n")
+			}
+			b.WriteString("table=0\n")
+		}
+		return b.String()
 	}
-	pfOut.WriteString("rc=0\n")
+	chain := func(srcs ...string) string {
+		s := "tool=iptables\n-N OLLAMA_CLUSTER\n"
+		for _, a := range srcs {
+			s += "-A OLLAMA_CLUSTER -s " + a + "/32 -j RETURN\n"
+		}
+		return s + "-A OLLAMA_CLUSTER -j DROP\nchain=0\nrc=0\nold=1\nlegacy=1\nold=1\nlegacy=1\n"
+	}
+	const noChain = "tool=iptables\niptables: No chain/target/match by that name.\nchain=1\niptables: Bad rule\nrc=1\n"
+	nftList := func(saddr string) string {
+		return "tool=nft\ntable inet ollama_cluster {\n\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\tiifname != \"lo\" tcp dport { 50052, 50053, 50054, 50055, 51052, 51054, 51055 } ip saddr != " + saddr + " drop\n\t}\n}\nrc=0\n"
+	}
 	cases := []struct {
+		name      string
 		w         cluster.Worker
 		out, tool string
 		state     string
 	}{
-		{fwWorker, "tool=iptables\nrc=0\nlegacy=1\n", toolIptables, fwPresent},
-		{fwWorker, "tool=iptables\niptables: Bad rule\nrc=1\nlegacy=0\n", toolIptables, fwOutdated},
-		{fwWorker, "tool=iptables\nsudo: a password is required\nrc=1\n", toolIptables, fwUnknown},
-		{fwWorker, "tool=\n", toolNone, fwUnsupported},
-		{fwWorker, "", toolNone, fwUnknown},
-		{fwWorker, "tool=nft\nError: No such file or directory\nrc=1\n", toolNft, fwAbsent},
-		{fwWorker, "tool=nft\ntable inet ollama_cluster {\n\tchain input {\n\t\ttype filter hook input priority filter; policy accept;\n\t\tiifname != \"lo\" tcp dport { 50052, 50053, 50054, 50055, 51052, 51054, 51055 } ip saddr != 10.100.48.1 drop\n\t}\n}\nrc=0\n", toolNft, fwPresent},
-		{mac, pfOut.String(), toolPf, fwPresent},
-		{mac, "tool=pfctl\nrc=0\n", toolPf, fwAbsent},
-		{mac, "tool=pfctl\nblock drop in quick on ! lo0 inet proto tcp from ! 10.100.48.1 to any port = 50052\nrc=0\n", toolPf, fwOutdated},
+		{"iptables two current", fwTwo, chain("10.100.48.1", "192.168.1.10"), toolIptables, fwPresent},
+		{"iptables one of two", fwTwo, chain("10.100.48.1"), toolIptables, fwOutdated},
+		{"iptables extra source", fwWorker, chain("10.100.48.1", "192.168.1.10"), toolIptables, fwOutdated},
+		{"iptables single-source rule, two routes", fwTwo, noChain + "old=0\nlegacy=1\nold=1\nlegacy=1\n", toolIptables, fwOutdated},
+		{"iptables single-source rule, one route", fwWorker, noChain + "old=0\nlegacy=1\n", toolIptables, fwPresent},
+		{"iptables one-server rule", fwWorker, noChain + "old=1\nlegacy=0\n", toolIptables, fwOutdated},
+		{"iptables missing", fwTwo, noChain + "old=1\nlegacy=1\nold=1\nlegacy=1\n", toolIptables, fwAbsent},
+		{"iptables sudo", fwWorker, "tool=iptables\nsudo: a password is required\nchain=1\n", toolIptables, fwUnknown},
+		{"no tool", fwWorker, "tool=\n", toolNone, fwUnsupported},
+		{"ssh failed", fwWorker, "", toolNone, fwUnknown},
+		{"nft missing", fwTwo, "tool=nft\nError: No such file or directory\nrc=1\n", toolNft, fwAbsent},
+		{"nft two current", fwTwo, nftList("{ 10.100.48.1, 192.168.1.10 }"), toolNft, fwPresent},
+		{"nft one of two", fwTwo, nftList("10.100.48.1"), toolNft, fwOutdated},
+		{"nft one current", fwWorker, nftList("10.100.48.1"), toolNft, fwPresent},
+		{"pf two current", macTwo, pfList("<ollama_cluster>", "10.100.48.1", "192.168.1.10"), toolPf, fwPresent},
+		{"pf one of two in table", macTwo, pfList("<ollama_cluster>", "10.100.48.1"), toolPf, fwOutdated},
+		{"pf single-source rule, two routes", macTwo, pfList("10.100.48.1"), toolPf, fwOutdated},
+		{"pf single-source rule, one route", mac, pfList("10.100.48.1"), toolPf, fwPresent},
+		{"pf missing", macTwo, "tool=pfctl\nrc=0\npfctl: Table does not exist.\ntable=1\n", toolPf, fwAbsent},
+		{"pf missing ports", mac, "tool=pfctl\nblock drop in quick on ! lo0 inet proto tcp from ! 10.100.48.1 to any port = 50052\nrc=0\ntable=1\n", toolPf, fwOutdated},
 	}
-	for i, c := range cases {
+	for _, c := range cases {
 		tool, state := parseFirewallProbe(c.w, c.out)
 		if tool != c.tool || state != c.state {
-			t.Errorf("case %d: got %q %q, want %q %q", i, tool, state, c.tool, c.state)
+			t.Errorf("%s: got %q %q, want %q %q", c.name, tool, state, c.tool, c.state)
 		}
+	}
+}
+
+func TestFirewallListenAddrs(t *testing.T) {
+	if got := listenAddrs(fwTwo); got != "the cable address 10.100.48.2 and the local network address 192.168.1.20" {
+		t.Errorf("two routes: %s", got)
+	}
+	lan := cluster.Worker{Addr: "192.168.1.20", Kind: cluster.RouteLAN}
+	if got := listenAddrs(lan); got != "the local network address 192.168.1.20" {
+		t.Errorf("lan: %s", got)
 	}
 }
 

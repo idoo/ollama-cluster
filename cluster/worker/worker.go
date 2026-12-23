@@ -35,8 +35,9 @@ import (
 
 // Options configure a worker.
 type Options struct {
-	// Addr is the address to listen on; it must be the direct-link address.
-	Addr       string
+	// Addrs are the addresses to listen on, one per route to the main
+	// Ollama, best first: the cable before the local network.
+	Addrs      []string
 	RPCPort    int
 	StatusPort int
 
@@ -66,17 +67,30 @@ type Worker struct {
 	slots []*slot
 
 	// run runs the RPC server of a slot until it exits or ctx ends; sockets
-	// reports whether a port listens and how many clients it has. Tests
-	// replace them.
-	run     func(ctx context.Context, s *slot) error
-	sockets func(port int) (listening bool, clients int)
-	now     func() time.Time
+	// reports whether a port listens and how many clients it has;
+	// localAddrs lists the addresses of the interfaces of this machine that
+	// have a link;
+	// devices lists the devices the RPC server serves. Tests replace them.
+	run        func(ctx context.Context, s *slot) error
+	sockets    func(port int) (listening bool, clients int)
+	localAddrs func() []string
+	devices    func(ctx context.Context) ([]cluster.RemoteDevice, error)
+	now        func() time.Time
+
+	// poll is how often the worker looks for addresses that came or went
+	// with a cable or a network; goneGrace is how long the address of a slot
+	// may be missing before the worker gives up the model on it.
+	poll      time.Duration
+	goneGrace time.Duration
 }
 
 // slot is one RPC server.
 type slot struct {
 	index int
 	port  int
+	// addr is the address its RPC server listens on; empty while the first
+	// slot waits for one.
+	addr string
 
 	// link is the transport negotiated with the last client.
 	link string
@@ -87,6 +101,15 @@ type slot struct {
 	idleSince time.Time
 	stopping  bool
 
+	// moving is set while its process is stopped to start one on another
+	// address; that restart is no failure. moved, when set, gets the exit of
+	// the process started for the move, for the acquire that waits for it.
+	moving bool
+	moved  chan error
+	// goneSince is when the address of the slot was first seen missing from
+	// this machine (cable unplugged, network off); zero while it is there.
+	goneSince time.Time
+
 	// servingSince is when the RPC server printed its transport line, right
 	// before it binds the port; zero while it starts or after it exited.
 	// accepted and closed count its client connections. They replace
@@ -94,6 +117,7 @@ type slot struct {
 	servingSince     time.Time
 	accepted, closed int
 
+	// cancel stops the current process of the slot.
 	cancel context.CancelFunc
 }
 
@@ -115,10 +139,16 @@ func newWorker(opts Options) *Worker {
 		opts.SlotIdle = cluster.DefaultSlotIdle
 	}
 	w := &Worker{
-		opts:    opts,
-		ports:   cluster.SlotPorts(opts.RPCPort, opts.StatusPort, opts.MaxSlots),
-		sockets: rpcSockets,
-		now:     time.Now,
+		opts:       opts,
+		ports:      cluster.SlotPorts(opts.RPCPort, opts.StatusPort, opts.MaxSlots),
+		sockets:    rpcSockets,
+		localAddrs: cluster.LinkedAddrs,
+		devices: func(ctx context.Context) ([]cluster.RemoteDevice, error) {
+			return listDevices(ctx, rpcLibDirs())
+		},
+		now:       time.Now,
+		poll:      2 * time.Second,
+		goneGrace: routeGoneGrace,
 	}
 	if runtime.GOOS != "linux" {
 		w.sockets = w.outputSockets
@@ -130,11 +160,19 @@ func newWorker(opts Options) *Worker {
 
 // Run starts the RPC server and the status server and blocks until ctx ends.
 func Run(ctx context.Context, opts Options) error {
-	if opts.Addr == "" {
-		return errors.New("worker address is required (the direct-link address of this machine)")
+	if len(opts.Addrs) == 0 {
+		return errors.New("worker address is required (the address of this machine on a route to the main Ollama)")
 	}
-	if ip := net.ParseIP(opts.Addr); ip != nil && ip.IsUnspecified() {
-		return errors.New("refusing to listen on all interfaces: the RPC server has no authentication, use the direct-link address")
+	for _, a := range opts.Addrs {
+		ip := net.ParseIP(a)
+		switch {
+		case ip == nil:
+			return fmt.Errorf("worker address %q is not an IP address", a)
+		case ip.IsUnspecified():
+			return errors.New("refusing to listen on all interfaces: the RPC server has no authentication, use the addresses of the routes to the main Ollama")
+		case ip.IsMulticast():
+			return fmt.Errorf("worker address %s is a multicast address, not an address of this machine", a)
+		}
 	}
 
 	hostname, _ := os.Hostname()
@@ -143,47 +181,233 @@ func Run(ctx context.Context, opts Options) error {
 		Hostname:  hostname,
 		Version:   version.Version,
 		LlamaCpp:  cluster.LlamaCppVersion,
-		Endpoint:  w.endpoint(w.opts.RPCPort),
 		StartedAt: time.Now(),
 	}
 
-	ln, err := net.Listen("tcp", net.JoinHostPort(w.opts.Addr, strconv.Itoa(w.opts.StatusPort)))
-	if err != nil {
+	srv := &http.Server{Handler: w.handler(), ReadHeaderTimeout: 5 * time.Second}
+	listeners := map[string]net.Listener{}
+	present := w.presentAddrs()
+	if err := w.syncListeners(srv, listeners, present); err != nil {
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
 		return fmt.Errorf("status server: %w", err)
 	}
-	srv := &http.Server{Handler: w.handler(), ReadHeaderTimeout: 5 * time.Second}
 	go func() {
 		<-ctx.Done()
 		_ = srv.Close()
 	}()
-	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			slog.Error("status server stopped", "error", err)
-		}
-	}()
 
 	slog.Info("cluster worker starting", "version", version.Version, "llama_cpp", cluster.LlamaCppVersion,
-		"rpc", w.status.Endpoint, "status", ln.Addr().String(), "max_slots", w.opts.MaxSlots, "slot_idle", w.opts.SlotIdle)
+		"addrs", strings.Join(w.opts.Addrs, ","), "rpc_port", w.opts.RPCPort, "status_port", w.opts.StatusPort,
+		"max_slots", w.opts.MaxSlots, "slot_idle", w.opts.SlotIdle)
+	go w.listenLoop(ctx, srv, listeners)
 	go w.reapLoop(ctx)
 	return w.supervise(ctx)
 }
 
-// supervise keeps the first RPC server running, restarting it with backoff.
-func (w *Worker) supervise(ctx context.Context) error {
-	backoff := 2 * time.Second
+// presentAddrs reports which addresses of Addrs are on an interface of this
+// machine that has a link now: a cable address only while the cable is
+// plugged.
+func (w *Worker) presentAddrs() map[string]bool {
+	local := w.localAddrs()
+	present := map[string]bool{}
+	for _, a := range w.opts.Addrs {
+		want := net.ParseIP(a)
+		for _, l := range local {
+			if want.Equal(net.ParseIP(l)) {
+				present[a] = true
+				break
+			}
+		}
+	}
+	return present
+}
+
+// bestAddr is the first address of Addrs that is present, or "".
+func (w *Worker) bestAddr(present map[string]bool) string {
+	for _, a := range w.opts.Addrs {
+		if present[a] {
+			return a
+		}
+	}
+	return ""
+}
+
+// syncListeners keeps one status listener on every address of Addrs that is
+// present, closing those whose address went away, and records them in the
+// status. It returns the errors of listeners that could not be opened.
+func (w *Worker) syncListeners(srv *http.Server, listeners map[string]net.Listener, present map[string]bool) error {
+	var errs []error
+	for _, a := range w.opts.Addrs {
+		ln, open := listeners[a]
+		switch {
+		case present[a] && !open:
+			ln, err := net.Listen("tcp", net.JoinHostPort(a, strconv.Itoa(w.opts.StatusPort)))
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			listeners[a] = ln
+			slog.Info("status server listening", "addr", ln.Addr().String())
+			go func() {
+				// closing the listener of an address that went away ends Serve too
+				if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+					slog.Error("status server stopped", "addr", a, "error", err)
+				}
+			}()
+		case !present[a] && open:
+			_ = ln.Close()
+			delete(listeners, a)
+			slog.Info("route address went away, status server no longer listens there", "addr", a)
+		}
+	}
+	addrs := make([]string, 0, len(listeners))
+	for _, a := range w.opts.Addrs {
+		if listeners[a] != nil {
+			addrs = append(addrs, a)
+		}
+	}
+	w.mu.Lock()
+	w.status.Addrs = addrs
+	w.mu.Unlock()
+	return errors.Join(errs...)
+}
+
+// listenLoop follows the addresses of this machine as cables are plugged and
+// networks come and go: the status server listens on those that are up, and
+// an idle first RPC server moves to the best one.
+func (w *Worker) listenLoop(ctx context.Context, srv *http.Server, listeners map[string]net.Listener) {
+	t := time.NewTicker(w.poll)
+	defer t.Stop()
+	lastErr := ""
 	for {
+		select {
+		case <-ctx.Done():
+			for _, ln := range listeners {
+				_ = ln.Close()
+			}
+			return
+		case <-t.C:
+		}
+		present := w.presentAddrs()
+		switch err := w.syncListeners(srv, listeners, present); {
+		case err == nil:
+			lastErr = ""
+		case err.Error() != lastErr:
+			lastErr = err.Error()
+			slog.Warn("status server cannot listen", "error", err)
+		}
+		w.rehome(present)
+	}
+}
+
+// routeGoneGrace is how long the address of a slot may be missing before the
+// worker gives up the model on it: a link that renegotiates is back sooner.
+const routeGoneGrace = 6 * time.Second
+
+// rehome gives up the models whose route is gone. A slot whose address has
+// been missing for the grace lost the connection to its llama-server for
+// good (the main Ollama cannot even close it), so its process stops and
+// frees the memory of that model: the first slot starts again on the best
+// present address, an extra slot ends. An idle RPC server is left alone
+// wherever it listens: the next model moves it to the route it comes in on
+// (acquire), and moving it earlier would only leave the worker without a
+// running server for a moment, right when a model may ask for it.
+func (w *Worker) rehome(present map[string]bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	now := w.now()
+	for _, s := range w.slots {
+		if s.cancel == nil || s.moving || s.stopping || s.addr == "" {
+			continue
+		}
+		switch {
+		case present[s.addr]:
+			s.goneSince = time.Time{}
+			continue
+		case s.goneSince.IsZero():
+			s.goneSince = now
+			continue
+		case now.Sub(s.goneSince) < w.goneGrace:
+			continue
+		}
+		if st := w.slotState(s, now); st.Clients == 0 {
+			continue
+		}
+		slog.Info("giving up the model of an rpc server, its route is gone", "slot", s.index, "addr", s.addr)
+		s.goneSince = time.Time{}
+		if s.index > 0 {
+			s.stopping = true
+		} else {
+			// supervise starts it again on the best present address
+			s.moving = true
+		}
+		s.cancel()
+	}
+}
+
+// supervise keeps the first RPC server running on the best present address,
+// restarting it with backoff when it fails. While no address is present it
+// waits; a restart that moves it to another address is no failure.
+func (w *Worker) supervise(ctx context.Context) error {
+	w.mu.Lock()
+	s := w.slots[0]
+	w.mu.Unlock()
+	backoff := 2 * time.Second
+	// report gets the exit of the process started for an acquire's move
+	var report chan error
+	moved := false
+	for {
+		present := w.presentAddrs()
+		w.mu.Lock()
+		switch {
+		case s.moved != nil:
+			// an acquire set the address and waits for the process
+			report, s.moved = s.moved, nil
+		default:
+			s.addr = w.bestAddr(present)
+		}
+		if s.addr == "" {
+			w.status.LastError = fmt.Sprintf("no route is up: none of %s is assigned to an interface of this machine (cable unplugged?)", strings.Join(w.opts.Addrs, ", "))
+			w.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(w.poll):
+			}
+			continue
+		}
+		pctx, cancel := context.WithCancel(ctx)
+		s.cancel = cancel
+		w.mu.Unlock()
+
 		started := time.Now()
-		err := w.runOnce(ctx)
+		// a move keeps the devices; listing them again only delays the model
+		err := w.runOnce(pctx, s, !moved)
+		cancel()
+		if report != nil {
+			report <- err
+			report = nil
+		}
 		if ctx.Err() != nil {
 			return nil
 		}
 
 		w.mu.Lock()
-		w.status.Restarts++
-		if err != nil {
-			w.status.LastError = err.Error()
+		s.cancel = nil
+		moved = s.moving
+		s.moving = false
+		if !moved {
+			w.status.Restarts++
+			if err != nil {
+				w.status.LastError = err.Error()
+			}
 		}
 		w.mu.Unlock()
+		if moved {
+			continue
+		}
 
 		if time.Since(started) > time.Minute {
 			backoff = 2 * time.Second
@@ -198,29 +422,30 @@ func (w *Worker) supervise(ctx context.Context) error {
 	}
 }
 
-// runOnce lists the devices and runs the first RPC server until it exits.
-func (w *Worker) runOnce(ctx context.Context) error {
-	devices, err := listDevices(ctx, rpcLibDirs())
-	if err != nil {
-		return err
-	}
-	if len(devices) == 0 {
-		// llama-server --list-devices never prints the CPU, while
-		// ggml-rpc-server serves it when no accelerator exists: a CPU-only
-		// worker lends its system memory
-		total, avail, ok := cluster.SystemMemory()
-		if !ok {
-			return errors.New("llama-server --list-devices found no GPU and the system memory cannot be read here; check the GPU driver, and in a container the GPU devices passed to it")
+// runOnce lists the devices, unless list is false, and runs the first RPC
+// server until it exits.
+func (w *Worker) runOnce(ctx context.Context, s *slot, list bool) error {
+	if list {
+		devices, err := w.devices(ctx)
+		if err != nil {
+			return err
 		}
-		devices = []cluster.RemoteDevice{{Name: "CPU", Description: fmt.Sprintf("CPU, %d threads", runtime.NumCPU()), TotalMemory: total, FreeMemory: avail}}
+		if len(devices) == 0 {
+			// llama-server --list-devices never prints the CPU, while
+			// ggml-rpc-server serves it when no accelerator exists: a CPU-only
+			// worker lends its system memory
+			total, avail, ok := cluster.SystemMemory()
+			if !ok {
+				return errors.New("llama-server --list-devices found no GPU and the system memory cannot be read here; check the GPU driver, and in a container the GPU devices passed to it")
+			}
+			devices = []cluster.RemoteDevice{{Name: "CPU", Description: fmt.Sprintf("CPU, %d threads", runtime.NumCPU()), TotalMemory: total, FreeMemory: avail}}
+		}
+		markIntegrated(devices)
+		w.mu.Lock()
+		w.status.Devices = devices
+		w.mu.Unlock()
 	}
-	markIntegrated(devices)
-	w.mu.Lock()
-	w.status.Devices = devices
-	first := w.slots[0]
-	w.mu.Unlock()
-
-	return w.run(ctx, first)
+	return w.run(ctx, s)
 }
 
 func rpcLibDirs() []string {
@@ -239,7 +464,10 @@ func (w *Worker) runServer(ctx context.Context, s *slot) error {
 	}
 	libDirs := rpcLibDirs()
 
-	args := []string{"-H", w.opts.Addr, "-p", strconv.Itoa(s.port)}
+	w.mu.Lock()
+	addr := s.addr
+	w.mu.Unlock()
+	args := []string{"-H", addr, "-p", strconv.Itoa(s.port)}
 	if w.opts.Cache {
 		args = append(args, "-c")
 	}
@@ -465,7 +693,12 @@ func (w *Worker) handler() http.Handler {
 		_ = json.NewEncoder(rw).Encode(w.snapshot())
 	})
 	mux.HandleFunc("POST /v1/slots/acquire", func(rw http.ResponseWriter, r *http.Request) {
-		lease, err := w.acquire(r.Context())
+		addr, err := w.requestAddr(r)
+		if err != nil {
+			http.Error(rw, err.Error(), http.StatusBadRequest)
+			return
+		}
+		lease, err := w.acquire(r.Context(), addr)
 		switch {
 		case errors.Is(err, errNoSlot):
 			http.Error(rw, err.Error(), http.StatusConflict)
@@ -489,8 +722,34 @@ func (w *Worker) handler() http.Handler {
 	return mux
 }
 
-func (w *Worker) endpoint(port int) string {
-	return net.JoinHostPort(w.opts.Addr, strconv.Itoa(port))
+// requestAddr returns the address of Addrs a request came in on: the RPC
+// server it gets listens on the same route.
+func (w *Worker) requestAddr(r *http.Request) (string, error) {
+	local, _ := r.Context().Value(http.LocalAddrContextKey).(net.Addr)
+	if local == nil {
+		return "", errors.New("the address the request came in on is unknown")
+	}
+	host, _, err := net.SplitHostPort(local.String())
+	if err != nil {
+		return "", err
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		for _, a := range w.opts.Addrs {
+			if ip.Equal(net.ParseIP(a)) {
+				return a, nil
+			}
+		}
+	}
+	return "", fmt.Errorf("the request came in on %s, which is not a route address of this worker (%s)", host, strings.Join(w.opts.Addrs, ", "))
+}
+
+// endpoint is the RPC host:port of the slot, or "" while it has no address.
+// w.mu must be held.
+func (s *slot) endpoint() string {
+	if s.addr == "" {
+		return ""
+	}
+	return net.JoinHostPort(s.addr, strconv.Itoa(s.port))
 }
 
 // slotState checks the sockets of a slot and settles its reservation, which
@@ -503,8 +762,8 @@ func (w *Worker) slotState(s *slot, now time.Time) cluster.SlotStatus {
 	}
 	st := cluster.SlotStatus{
 		Index:    s.index,
-		Endpoint: w.endpoint(s.port),
-		Running:  listening && !s.stopping,
+		Endpoint: s.endpoint(),
+		Running:  listening && !s.stopping && !s.moving,
 		Clients:  clients,
 		Reserved: !s.reservedUntil.IsZero(),
 		Link:     s.link,
@@ -515,20 +774,45 @@ func (w *Worker) slotState(s *slot, now time.Time) cluster.SlotStatus {
 	return st
 }
 
-// acquire reserves a free RPC server for a model, starting a new one when
-// none is free and fewer than MaxSlots run.
-func (w *Worker) acquire(ctx context.Context) (cluster.SlotLease, error) {
+// acquire reserves a free RPC server listening on addr, the address the
+// request came in on, so the main Ollama reaches it over the same route: a
+// free one there, else a free one moved there, else a new one while fewer
+// than MaxSlots run. A slot with a client or a reservation is never touched.
+func (w *Worker) acquire(ctx context.Context, addr string) (cluster.SlotLease, error) {
 	w.mu.Lock()
 	now := w.now()
+	var other *slot
 	for _, s := range w.slots {
-		if w.slotState(s, now).Free() {
+		if !w.slotState(s, now).Free() {
+			continue
+		}
+		if s.addr == addr {
 			s.reservedUntil = now.Add(cluster.SlotLeaseTTL)
 			s.idleSince = time.Time{}
+			lease := cluster.SlotLease{Index: s.index, Endpoint: s.endpoint()}
 			w.mu.Unlock()
-			slog.Info("rpc slot reserved", "slot", s.index, "port", s.port)
-			return cluster.SlotLease{Index: s.index, Endpoint: w.endpoint(s.port)}, nil
+			slog.Info("rpc slot reserved", "slot", s.index, "endpoint", lease.Endpoint)
+			return lease, nil
+		}
+		if other == nil && s.cancel != nil {
+			other = s
 		}
 	}
+
+	if s := other; s != nil {
+		// its process stops and one starts on addr: supervise does that for
+		// the first slot, serveSlot for the others; it stays reserved meanwhile
+		slog.Info("moving rpc slot", "slot", s.index, "from", s.addr, "to", addr)
+		done := make(chan error, 1)
+		s.addr = addr
+		s.moving, s.moved = true, done
+		s.reservedUntil = now.Add(cluster.SlotStartTimeout + cluster.SlotLeaseTTL)
+		s.idleSince = time.Time{}
+		s.cancel()
+		w.mu.Unlock()
+		return w.awaitSlot(ctx, s, done)
+	}
+
 	if len(w.slots) >= w.opts.MaxSlots {
 		w.mu.Unlock()
 		return cluster.SlotLease{}, errNoSlot
@@ -542,25 +826,50 @@ func (w *Worker) acquire(ctx context.Context) (cluster.SlotLease, error) {
 		}
 	}
 	sctx, cancel := context.WithCancel(context.Background())
-	s := &slot{index: index, port: w.ports[index], reservedUntil: now.Add(cluster.SlotStartTimeout + cluster.SlotLeaseTTL), cancel: cancel}
+	s := &slot{index: index, port: w.ports[index], addr: addr, reservedUntil: now.Add(cluster.SlotStartTimeout + cluster.SlotLeaseTTL), cancel: cancel}
 	w.slots = append(w.slots, s)
 	slices.SortFunc(w.slots, func(a, b *slot) int { return a.index - b.index })
 	w.mu.Unlock()
 
 	done := make(chan error, 1)
-	go func() {
-		err := w.run(sctx, s)
-		w.mu.Lock()
-		w.slots = slices.DeleteFunc(w.slots, func(o *slot) bool { return o == s })
-		w.mu.Unlock()
-		if sctx.Err() == nil {
-			slog.Warn("rpc slot exited", "slot", s.index, "port", s.port, "error", err)
-		}
-		cancel()
-		done <- err
-	}()
+	go w.serveSlot(sctx, s, done)
+	slog.Info("starting rpc slot", "slot", index, "addr", addr, "port", s.port)
+	return w.awaitSlot(ctx, s, done)
+}
 
-	slog.Info("starting rpc slot", "slot", index, "port", s.port)
+// serveSlot runs the RPC server of an extra slot until it is stopped or exits
+// on its own; a process stopped for a move is followed by one on the new
+// address. report gets the exit of the first process.
+func (w *Worker) serveSlot(ctx context.Context, s *slot, report chan error) {
+	for {
+		err := w.run(ctx, s)
+		if report != nil {
+			report <- err
+		}
+		w.mu.Lock()
+		s.cancel()
+		next := s.moving && !s.stopping
+		stopped := s.stopping
+		report = s.moved
+		s.moving, s.moved = false, nil
+		if next {
+			ctx, s.cancel = context.WithCancel(context.Background())
+		} else {
+			w.slots = slices.DeleteFunc(w.slots, func(o *slot) bool { return o == s })
+		}
+		w.mu.Unlock()
+		if !next {
+			if !stopped {
+				slog.Warn("rpc slot exited", "slot", s.index, "port", s.port, "error", err)
+			}
+			return
+		}
+	}
+}
+
+// awaitSlot waits until the RPC server of s, started or moved for an
+// acquire, listens and reserves it; done gets the exit of that server.
+func (w *Worker) awaitSlot(ctx context.Context, s *slot, done chan error) (cluster.SlotLease, error) {
 	deadline := time.NewTimer(cluster.SlotStartTimeout)
 	defer deadline.Stop()
 	tick := time.NewTicker(100 * time.Millisecond)
@@ -568,11 +877,13 @@ func (w *Worker) acquire(ctx context.Context) (cluster.SlotLease, error) {
 	for {
 		w.mu.Lock()
 		listening, _ := w.sockets(s.port)
-		if listening {
+		// while moving, the old process may still hold the port
+		if listening && !s.moving {
 			s.reservedUntil = w.now().Add(cluster.SlotLeaseTTL)
+			lease := cluster.SlotLease{Index: s.index, Endpoint: s.endpoint()}
 			w.mu.Unlock()
-			slog.Info("rpc slot reserved", "slot", s.index, "port", s.port)
-			return cluster.SlotLease{Index: s.index, Endpoint: w.endpoint(s.port)}, nil
+			slog.Info("rpc slot reserved", "slot", s.index, "endpoint", lease.Endpoint)
+			return lease, nil
 		}
 		w.mu.Unlock()
 		select {
@@ -580,12 +891,17 @@ func (w *Worker) acquire(ctx context.Context) (cluster.SlotLease, error) {
 			if err == nil {
 				err = errors.New("rpc server exited")
 			}
-			return cluster.SlotLease{}, fmt.Errorf("starting rpc slot %d: %w", index, err)
+			return cluster.SlotLease{}, fmt.Errorf("starting rpc slot %d: %w", s.index, err)
 		case <-deadline.C:
-			cancel()
-			return cluster.SlotLease{}, fmt.Errorf("rpc slot %d did not listen on port %d within %s", index, s.port, cluster.SlotStartTimeout)
+			if s.index > 0 {
+				w.mu.Lock()
+				s.stopping = true
+				s.cancel()
+				w.mu.Unlock()
+			}
+			return cluster.SlotLease{}, fmt.Errorf("rpc slot %d did not listen on port %d within %s", s.index, s.port, cluster.SlotStartTimeout)
 		case <-ctx.Done():
-			// the new slot goes on starting and serves the next request
+			// the slot goes on starting and serves the next request
 			return cluster.SlotLease{}, ctx.Err()
 		case <-tick.C:
 		}
@@ -597,9 +913,9 @@ func (w *Worker) release(endpoint string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	for _, s := range w.slots {
-		if w.endpoint(s.port) == endpoint && !s.reservedUntil.IsZero() {
+		if endpoint != "" && s.endpoint() == endpoint && !s.reservedUntil.IsZero() {
 			s.reservedUntil = time.Time{}
-			slog.Info("rpc slot released", "slot", s.index, "port", s.port)
+			slog.Info("rpc slot released", "slot", s.index, "endpoint", endpoint)
 		}
 	}
 }
@@ -636,6 +952,7 @@ func (w *Worker) reapLoop(ctx context.Context) {
 		case <-ctx.Done():
 			w.mu.Lock()
 			for _, s := range w.slots {
+				s.stopping = true
 				if s.cancel != nil {
 					s.cancel()
 				}
@@ -652,6 +969,7 @@ func (w *Worker) snapshot() cluster.WorkerStatus {
 	w.mu.Lock()
 	st := w.status
 	st.Devices = slices.Clone(w.status.Devices)
+	st.Addrs = slices.Clone(w.status.Addrs)
 	now := w.now()
 	st.MaxSlots = w.opts.MaxSlots
 	st.FreeSlots = w.opts.MaxSlots - len(w.slots)
@@ -662,6 +980,7 @@ func (w *Worker) snapshot() cluster.WorkerStatus {
 			st.FreeSlots++
 		}
 		if s.index == 0 {
+			st.Endpoint = ss.Endpoint
 			st.Running = ss.Running
 			st.Clients = ss.Clients
 		}

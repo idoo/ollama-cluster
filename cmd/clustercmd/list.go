@@ -473,8 +473,13 @@ func placement(st *cluster.StatusResponse, l cluster.LoadedModel) string {
 		split = true
 		name := d.Name
 		for _, c := range st.Workers {
-			if strings.Contains(d.Name, c.Worker.Endpoint()) {
-				name = c.Worker.Label() + slotSuffix(c.Worker, l.WorkerSlots)
+			// A loaded model stays on the route it started on, which need
+			// not be the route the check went over just now.
+			conf := configuredWorker(&st.Config, c.Worker)
+			for _, rt := range conf.Routes() {
+				if strings.Contains(d.Name, conf.Via(rt).Endpoint()) {
+					name = conf.Label() + slotSuffix(conf, l.WorkerSlots)
+				}
 			}
 		}
 		parts = append(parts, fmt.Sprintf("%s %s", name, humanBytes(d.Size)))
@@ -520,12 +525,12 @@ func unloads(l cluster.LoadedModel) string {
 }
 
 // slotSuffix names the worker slot a model uses when it is not the first
-// one: "#1" for the second RPC server.
+// one: "#1" for the second RPC server. The slot may be on any route of w.
 func slotSuffix(w cluster.Worker, slots []string) string {
 	ports := w.SlotPorts()
 	for _, ep := range slots {
 		host, port, err := net.SplitHostPort(ep)
-		if err != nil || host != w.Addr {
+		if err != nil || !slices.Contains(w.Addrs(), host) {
 			continue
 		}
 		p, _ := strconv.Atoi(port)

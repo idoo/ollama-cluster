@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ollama/ollama/cluster"
 )
 
 func iface(name, cidr, rdma string) netIf {
@@ -29,47 +31,68 @@ func TestFindLink(t *testing.T) {
 		iface("enP2p1s0f0np0", "10.100.49.2/24", "roceP2p1s0f0"),
 	}
 
-	l, ok := findLink(local, remote, "", false)
-	if !ok || l.Remote.Addr.String() != "10.100.48.2" || l.Local.Addr.String() != "10.100.48.1" || l.Kind != linkRDMA {
-		t.Fatalf("auto: %+v %v", l, ok)
+	l := findLinks(local, remote, "", false)
+	if len(l) != 1 || l[0].Remote.Addr.String() != "10.100.48.2" || l[0].Local.Addr.String() != "10.100.48.1" || l[0].Kind != cluster.RouteRDMA {
+		t.Fatalf("auto: %+v", l)
 	}
-	if l.Describe() != "RDMA rocep1s0f0 <-> rocep1s0f0" {
-		t.Fatalf("describe: %s", l.Describe())
+	if l[0].Describe() != "RDMA rocep1s0f0 <-> rocep1s0f0" {
+		t.Fatalf("describe: %s", l[0].Describe())
 	}
-	l, ok = findLink(local, remote, "10.100.49.2", false)
-	if !ok || l.Local.Addr.String() != "10.100.49.1" {
-		t.Fatalf("wanted address: %+v %v", l, ok)
+	if r := l[0].Route(); r != (cluster.Route{Kind: cluster.RouteRDMA, Addr: "10.100.48.2", LocalAddr: "10.100.48.1"}) {
+		t.Fatalf("route: %+v", r)
 	}
-	if _, ok := findLink(local, remote, "192.168.5.61", false); ok {
-		t.Fatal("LAN address must be refused without allowLAN")
+	// The cable comes first, the LAN follows only with allowLAN.
+	l = findLinks(local, remote, "", true)
+	if len(l) != 2 || l[0].Kind != cluster.RouteRDMA || l[1].Kind != cluster.RouteLAN || l[1].Local.Addr.String() != "192.168.5.60" {
+		t.Fatalf("cable and LAN: %+v", l)
 	}
-	if l, ok := findLink(local, remote, "192.168.5.61", true); !ok || l.Local.Addr.String() != "192.168.5.60" || l.Kind != linkLAN {
-		t.Fatalf("allowLAN: %+v %v", l, ok)
+	// wantAddr picks one route and only that one.
+	l = findLinks(local, remote, "10.100.49.2", true)
+	if len(l) != 1 || l[0].Local.Addr.String() != "10.100.49.1" {
+		t.Fatalf("wanted address: %+v", l)
 	}
-	if _, ok := findLink(local[:1], remote, "", false); ok {
-		t.Fatal("no cable must be refused")
+	if l := findLinks(local, remote, "192.168.5.61", false); len(l) != 0 {
+		t.Fatalf("LAN address must be refused without allowLAN: %+v", l)
+	}
+	if l := findLinks(local, remote, "192.168.5.61", true); len(l) != 1 || l[0].Local.Addr.String() != "192.168.5.60" || l[0].Kind != cluster.RouteLAN {
+		t.Fatalf("allowLAN: %+v", l)
+	}
+	if l := findLinks(local[:1], remote, "", false); len(l) != 0 {
+		t.Fatalf("no cable must be refused: %+v", l)
 	}
 
-	// Two Macs: Wi-Fi plus a Thunderbolt cable without RDMA. The cable wins
-	// over the LAN even with allowLAN, and needs no flag.
+	// Two Macs: Wi-Fi plus a Thunderbolt cable without RDMA.
 	tbL, tbR := iface("en2", "10.0.7.1/24", ""), iface("en1", "10.0.7.2/24", "")
 	tbL.Port, tbR.Port = portThunderbolt, portThunderbolt
 	macL := []netIf{iface("en0", "192.168.1.6/24", ""), tbL}
 	macR := []netIf{iface("en0", "192.168.1.14/24", ""), tbR}
-	if l, ok := findLink(macL, macR, "", true); !ok || l.Kind != linkDirect || l.Remote.Name != "en1" || l.Describe() != "Thunderbolt, TCP (no RDMA)" {
-		t.Fatalf("thunderbolt: %+v %v", l, ok)
+	l = findLinks(macL, macR, "", true)
+	if len(l) != 2 || l[0].Kind != cluster.RouteDirect || l[0].Remote.Name != "en1" || l[0].Describe() != "Thunderbolt/USB4 cable, TCP" || l[1].Remote.Name != "en0" {
+		t.Fatalf("thunderbolt: %+v", l)
 	}
-	// Apple RDMA over Thunderbolt 5 beats the plain cable.
+	// Fixed addresses on the cable beat the self-assigned ones, wherever
+	// they are listed.
+	selfL, selfR := iface("bridge0", "169.254.3.1/16", ""), iface("bridge0", "169.254.9.2/16", "")
+	selfL.Port, selfR.Port = portBridge, portBridge
+	l = findLinks([]netIf{selfL, tbL}, []netIf{selfR, tbR}, "", false)
+	if len(l) != 1 || l[0].Remote.Addr.String() != "10.0.7.2" {
+		t.Fatalf("fixed over 169.254: %+v", l)
+	}
+	if l := findLinks([]netIf{selfL}, []netIf{selfR}, "", false); len(l) != 1 || l[0].Kind != cluster.RouteDirect {
+		t.Fatalf("169.254 alone is still a cable: %+v", l)
+	}
+	// Apple RDMA over Thunderbolt 5 beats both.
 	rL, rR := iface("en3", "10.0.8.1/24", "rdma_en3"), iface("en3", "10.0.8.2/24", "rdma_en3")
 	rL.Port, rR.Port = portThunderbolt, portThunderbolt
-	if l, ok := findLink(append(macL, rL), append(macR, rR), "", false); !ok || l.Kind != linkRDMA || l.Describe() != "RDMA rdma_en3 <-> rdma_en3" {
-		t.Fatalf("apple rdma: %+v %v", l, ok)
+	l = findLinks(append(macL, selfL, rL), append(macR, selfR, rR), "", false)
+	if len(l) != 1 || l[0].Kind != cluster.RouteRDMA || l[0].Describe() != "RDMA rdma_en3 <-> rdma_en3" {
+		t.Fatalf("apple rdma: %+v", l)
 	}
-	if l, ok := findLink(macL[:1], macR[:1], "", false); ok {
+	if l := findLinks(macL[:1], macR[:1], "", false); len(l) != 0 {
 		t.Fatalf("Wi-Fi only must be refused without allowLAN: %+v", l)
 	}
-	if l, ok := findLink(macL[:1], macR[:1], "", true); !ok || l.Kind != linkLAN || l.Describe() != "local network, no RDMA (--allow-lan)" {
-		t.Fatalf("Wi-Fi with allowLAN: %+v %v", l, ok)
+	if l := findLinks(macL[:1], macR[:1], "", true); len(l) != 1 || l[0].Kind != cluster.RouteLAN || l[0].Describe() != "local network" {
+		t.Fatalf("Wi-Fi with allowLAN: %+v", l)
 	}
 }
 

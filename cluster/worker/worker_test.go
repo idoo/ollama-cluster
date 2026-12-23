@@ -115,7 +115,7 @@ func (r *stepReader) Read(p []byte) (int, error) {
 // is no /proc/net/tcp.
 func TestOutputSockets(t *testing.T) {
 	now := time.Unix(1000, 0)
-	w := newWorker(Options{Addr: "10.100.48.2"})
+	w := newWorker(Options{Addrs: []string{"10.100.48.2"}})
 	w.now = func() time.Time { return now }
 	s := w.slots[0]
 

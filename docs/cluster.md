@@ -2,13 +2,14 @@
 
 `ollama cluster` lets one Ollama use the GPU memory of a second machine. The second machine runs only a small worker: the ggml RPC server from the same llama.cpp build that Ollama ships. Ollama keeps one address, one model list and the same API. A model that fits on the first machine stays there; a larger one is split across both machines automatically.
 
-It was built and tested on two NVIDIA DGX Spark (ASUS Ascent GX10) connected with a 200 Gb/s direct cable (ConnectX-7, RDMA). It also runs on Macs with Apple Silicon (Metal, over Thunderbolt or the LAN), on Linux with CUDA, ROCm, Vulkan or the CPU only, and on mixed pairs: a Mac with a Linux worker, or back.
+It was built and tested on two NVIDIA DGX Spark (ASUS Ascent GX10) connected with a 200 Gb/s direct cable (ConnectX-7, RDMA). It also runs on Macs with Apple Silicon (Metal, over a Thunderbolt or USB4 cable, the local network, or both), on Linux with CUDA, ROCm, Vulkan or the CPU only, and on mixed pairs: a Mac with a Linux worker, or back.
 
 The same commands also keep GGUF models from Hugging Face as plain repository copies in several locations ordered from the fastest disk, and register them in Ollama without a second copy.
 
 ## How it works
 
-- The worker is `ollama cluster worker`: it runs `ggml-rpc-server` from the Ollama build, listens only on the direct-cable address, and reports its state (version, llama.cpp build, devices, free memory, connected clients, transport) on a status port.
+- The worker is `ollama cluster worker`: it runs `ggml-rpc-server` from the Ollama build, listens only on the addresses of its routes (the direct-cable address, and the local network address when it was added with `--allow-lan`), and reports its state (version, llama.cpp build, devices, free memory, connected clients, transport, the addresses it listens on) on a status port.
+- A worker has one or two routes: a direct cable (with RDMA where both ends have it) and, with `--allow-lan`, the local network. Before every load the routes are tried best first, the cable before the local network, and the model uses the first one that answers. A loaded model stays on the route it started on.
 - Ollama sees each worker device as an extra GPU with library `RPC` (`RPC0[10.100.48.2:50052]`). The scheduler adds `--rpc` only to runners placed on a worker.
 - **Ollama never depends on the second machine.** Before every load the worker is checked; a worker that is down, runs another build or already holds a model is skipped and the model loads on this machine. The check is repeated right before llama-server starts. A model that was placed with the worker but loaded here only because the worker failed that last check is not left here until it unloads: Ollama checks the worker again (after 30 s, doubling with each such fallback of the model in a row, up to 30 min) and, once it is back with a free slot, reloads the model on its next request so it is placed again. `ollama cluster status` and the `/cluster` page mark such a model.
 - Policy `auto` (default): a worker is used only when the model does not fit here, counting memory that unloading other models would free. Policy `spread` (or `OLLAMA_SCHED_SPREAD=1`) splits every model. Policy `worker-first` sends models from a given size to the worker first. Memory can be kept free on the first machine, and single models can have their own rule; see [Where models go](#where-models-go). A request can force a split or the first machine with the option `cluster_split: true|false`.
@@ -17,7 +18,7 @@ The same commands also keep GGUF models from Hugging Face as plain repository co
 ## Requirements
 
 - Two machines running the same Ollama cluster build (the same llama.cpp RPC protocol). Their GPUs may differ: each side uses its own backend (CUDA, ROCm, Vulkan, Metal or the CPU), and the worker's devices appear to Ollama as RPC GPUs. Tested: two DGX Spark (driver 580, CUDA 13); two Apple Silicon Macs (M1 Max and M1, Metal).
-- A direct link between them with an IPv4 address on both ends in one subnet (e.g. 10.100.48.1/24 and 10.100.48.2/24): a network cable, or a Thunderbolt cable between two Macs. Ports with RDMA are detected automatically. A worker on the ordinary LAN is refused unless `--allow-lan` is given: the RPC server has no authentication.
+- A direct link between them with an IPv4 address on both ends in one subnet (e.g. 10.100.48.1/24 and 10.100.48.2/24): a network cable, or a Thunderbolt or USB4 cable between two Macs (there `add` sets the addresses itself, see [Two Macs and a USB-C cable](#two-macs-and-a-usb-c-cable)). Ports with RDMA are detected automatically. The ordinary local network is used only with `--allow-lan`, alone or as the second route next to the cable; without it a worker that is reachable only over the local network is refused: the RPC server has no authentication.
 - SSH from the first machine to the second (`add` copies your key with `ssh-copy-id` when only a password works).
 - The worker runs in Docker when Ollama here runs in Docker and the second machine has Docker (the worker runs from the same image). Otherwise it runs natively from a copy of the build in `~/.ollama-cluster/worker`: as a systemd user service on Linux, as a LaunchAgent on macOS.
 
@@ -54,7 +55,7 @@ ollama cluster add user@10.100.48.2 --image ollama-cluster:0.40.4-cluster
 
 The container settings are saved to `~/.ollama-cluster/backups/` first, and Ollama is restarted only after confirmation (or with `--yes`). Finally a small model is loaded across both machines as a test. Running `add` again finishes an interrupted run or reports that everything is set.
 
-The worker listens only on the link address. To also drop other hosts on that link, `add` offers a firewall rule on the worker (needs sudo there once). On Linux it is an iptables rule, or an nft rule where only nftables is installed:
+The worker listens only on the addresses of its routes: the link address, and with `--allow-lan` also its address on the local network. To also drop other hosts on those networks, `add` offers a firewall rule on the worker (needs sudo there once); it admits this machine's address on every route. On Linux it is an iptables rule, or an nft rule where only nftables is installed:
 
 ```sh
 sudo iptables -I INPUT ! -i lo -p tcp -m multiport --dports 50052,50053 ! -s 10.100.48.1 -j DROP
@@ -77,9 +78,55 @@ The script builds Ollama with `ggml-rpc-server` (Metal, with Apple RDMA compiled
 
 ### The link
 
-- Thunderbolt cable: give the Thunderbolt port of each Mac a static address in one subnet (System Settings > Network, or `networksetup`). `networksetup -listallhardwareports` lists the ports as "Thunderbolt 1", "Thunderbolt 2", ... (`en1`, `en2`, ...) and "Thunderbolt Bridge" (`bridge0`). TCP over Thunderbolt works with the address on either; RDMA needs the address on the port `enX` itself, with the Thunderbolt Bridge inactive. A self-assigned `169.254.x.x` address changes after a reboot; set a static one.
-- RDMA over Thunderbolt needs macOS 26.2 or later and Thunderbolt 5 on both Macs, and `rdma_ctl enable` run once in Recovery on each. `ibv_devices` lists `rdma_enX`; `ibv_devinfo -d rdma_enX` must show `PORT_ACTIVE`. When both ends support it, the worker log shows `RDMA(Apple/UC) activated`; otherwise the connection stays on TCP. A Mac has at most 10 UC queue pairs.
-- Without a cable, Ethernet or Wi-Fi works with `--allow-lan`, only slower.
+- Thunderbolt or USB4 cable between two Macs: `ollama cluster add` sets it up, see [Two Macs and a USB-C cable](#two-macs-and-a-usb-c-cable). `networksetup -listallhardwareports` lists the ports as "Thunderbolt 1", "Thunderbolt 2", ... (`en1`, `en2`, ...) and "Thunderbolt Bridge" (`bridge0`). TCP over Thunderbolt works with the address on either; RDMA needs the address on the port `enX` itself, with the Thunderbolt Bridge inactive. A self-assigned `169.254.x.x` address changes after a reboot, so it is not used.
+- RDMA over Thunderbolt needs macOS 26.2 or later and Thunderbolt 5 on both Macs, and `rdma_ctl enable` run once in Recovery on each. `ibv_devices` lists `rdma_enX`; `ibv_devinfo -d rdma_enX` must show `PORT_ACTIVE`. When both ends support it, the worker log shows `RDMA(Apple/UC) activated`; otherwise the connection stays on TCP. A Mac has at most 10 UC queue pairs. The "Ollama cluster" service that `add` creates sits on the Thunderbolt Bridge, so it gives TCP. For RDMA give the Thunderbolt port `enX` of each Mac a static address in one subnet yourself (System Settings > Network, or `networksetup -setmanual "Thunderbolt 1" 10.100.49.1 255.255.255.0`) and add the worker by that address; `add` then uses these addresses and creates no service.
+- Ethernet or Wi-Fi works with `--allow-lan`, only slower: as the only route when there is no cable, or as the fallback next to the cable.
+
+### Two Macs and a USB-C cable
+
+The cable: Thunderbolt 3, 4 or 5, or USB4, between the USB-C ports of the two Macs. The charging cable that ships with a Mac is USB 2.0 and brings up no link: System Information > Thunderbolt/USB4 then shows "No device connected".
+
+With the cable plugged in:
+
+```sh
+ollama cluster add user@other-mac.local
+```
+
+`add` creates a network service named "Ollama cluster" on the Thunderbolt Bridge of both Macs and gives it fixed addresses: 10.100.48.1 on this Mac and 10.100.48.2 on the other one, or the next free 10.100.x.0/24 when that subnet is taken. It needs no sudo. The system's own "Thunderbolt Bridge" service (DHCP, a self-assigned `169.254.x.x` address) stays as it is. `ollama cluster remove` deletes the service again on both Macs. The fixed address is on the interface only while a cable is connected.
+
+Cable plus Wi-Fi or Ethernet:
+
+```sh
+ollama cluster add user@other-mac.local --allow-lan
+```
+
+This records both routes. Each model load takes the cable while it is plugged in and the local network while it is not. A loaded model stays on the route it started on; unload it (`ollama stop <model>`), or let it expire, to move it. The worker then listens on both addresses, so the RPC port, which has no authentication, is on the local network: use `--allow-lan` only on a network you trust, and add the firewall rule that `add` offers.
+
+Adding without the cable: with `--allow-lan`, `add` prepares the cable addresses too, and the cable is used from the first model load after it is plugged in. Without `--allow-lan`, `add` stops and asks for the cable.
+
+`ollama cluster doctor` shows every route of the worker:
+
+- `cable 10.100.48.2, in use`: the cable is connected and models load over it;
+- `cable not connected, models go over the local network`: plug the cable in, the next model load takes it;
+- `cable 10.100.48.2, connected, worker does not answer`: this Mac has its cable address but the worker does not answer there; models go over the local network meanwhile, and `ollama cluster add` run again sets the worker up for the cable;
+- `local network 192.168.1.20, fallback`: the cable is in use and the local network is there for when it is not.
+
+A worker with only the cable route is not used while the cable is unplugged; models then load on this Mac.
+
+The same by hand, for those who prefer it. On this Mac:
+
+```sh
+networksetup -createnetworkservice "Ollama cluster" "Thunderbolt Bridge"
+networksetup -setmanual "Ollama cluster" 10.100.48.1 255.255.255.0
+networksetup -setv6off "Ollama cluster"
+networksetup -getinfo "Ollama cluster"        # IP address: 10.100.48.1
+```
+
+On the other Mac the same with 10.100.48.2, then `ollama cluster add user@10.100.48.2`. To undo it on each Mac:
+
+```sh
+networksetup -removenetworkservice "Ollama cluster"
+```
 
 ### The worker
 
@@ -128,6 +175,8 @@ Head: MacBook Pro M1 Max 64 GB. Workers: MacBook Air M1 8 GB on the same Wi-Fi, 
 
 Every placement produced the same text as the single machine. The drop is the network latency paid on every token (tensor parallelism pays it on every layer); this shows that the split works between a Mac and a Mac or Linux worker, not a recommended setup. Use a direct cable, and RDMA where both ends have it.
 
+The switch between routes was checked with the Linux worker on two addresses, the first one standing in for the cable: with both up the model loads over the first; after the first address is taken away the next load goes over the second, and back again once it returns. A model that was loaded over the address that went away is given up by the worker after about 8 seconds, which frees its memory there. Every load produced the same text.
+
 ## Mixed pairs and other Linux machines
 
 The worker must run the same build as the head, built for its own OS and architecture. When both machines have the same OS and architecture, `add` copies this machine's build (or the cluster image). Otherwise build the worker's package and pass it with `--package` (a directory or a `.tgz` with `bin/ollama` and `lib/ollama`):
@@ -161,7 +210,16 @@ Linux backends: CUDA (NVIDIA, `nvidia-smi`), ROCm (AMD, `amd-smi` or `rocm-smi`)
 
 Every command explains what it does and changes, with examples: `ollama cluster <command> help`, `ollama cluster help <command>` or `--help`.
 
-The configuration lives in `cluster.json` next to the models (`OLLAMA_MODELS`, or `OLLAMA_CLUSTER_CONFIG`).
+The configuration lives in `cluster.json` next to the models (`OLLAMA_MODELS`, or `OLLAMA_CLUSTER_CONFIG`). The fields of a worker that describe its routes:
+
+| Field | Meaning |
+|---|---|
+| `addr`, `local_addr` | the main route: the worker's address and this machine's address on the same network |
+| `link` | what the main route is: `rdma` (a cable with RDMA), `direct` (a cable, TCP) or `lan` (the local network) |
+| `lan` | the local network as a second route next to a cable, as `{"addr": ..., "local_addr": ...}`; present only after `add --allow-lan` |
+| `cable_service` | `true` when `add` created the "Ollama cluster" network service on the worker, so `remove` deletes it; the same field at the top level says so for this machine |
+
+The worker process gets one `--addr` per route, best first: `ollama cluster worker --addr 10.100.48.2 --addr 192.168.1.20 --port 50052 --status-port 50053`. `add` writes this command into the container, the systemd unit or the LaunchAgent, and `upgrade` writes it again.
 
 ## Where models go
 
@@ -182,7 +240,7 @@ How it reaches llama-server: a model placed only on the worker starts with `--de
 
 Split by layers, the two machines compute one after the other, so a split model is slower than the same model on one machine. With tensor parallelism (llama.cpp `-sm tensor` over RPC, from llama.cpp b11521) both machines compute every layer, each with half of the weights, and exchange partial results directly; generation gets faster than on one machine, also for models that fit here. Turn it on for all models with `ollama cluster policy tensor on`, or for one model with `ollama cluster policy model <name> tensor`; a request can force or forbid it with `"cluster_tensor": true` or `false` in its options.
 
-How it runs: llama.cpp pairs exactly two RPC servers, so the GPU of this machine is served by a second RPC server that Ollama starts next to llama-server and stops with it. It listens on the address of this machine on the direct link (`local_addr` of the worker): through 127.0.0.1 the connection stays on TCP and generation was 4x slower than on one machine (llama3.1:8b 13 tok/s). llama-server gets `--rpc <worker>,<this machine> --device RPC0,RPC1 --split-mode tensor --tensor-split 1,1 -ngl 999 --fit off`. The worker comes first: the first server listens for the second one on its RPC port + 1000 (51052 for the first slot of the worker, 51054 and 51055 for the next ones).
+How it runs: llama.cpp pairs exactly two RPC servers, so the GPU of this machine is served by a second RPC server that Ollama starts next to llama-server and stops with it. It listens on the address of this machine on the route the model loads over (`local_addr` of the worker, or of its `lan` route while the cable is unplugged): through 127.0.0.1 the connection stays on TCP and generation was 4x slower than on one machine (llama3.1:8b 13 tok/s). llama-server gets `--rpc <worker>,<this machine> --device RPC0,RPC1 --split-mode tensor --tensor-split 1,1 -ngl 999 --fit off`. The worker comes first: the first server listens for the second one on its RPC port + 1000 (51052 for the first slot of the worker, 51054 and 51055 for the next ones).
 
 When it is used: one GPU here, one worker GPU, a free slot on the worker, and half of the model plus a tenth fits on each machine (llama-server cannot fit the context to the memory in this mode, so Ollama checks it before). Otherwise the policy decides, e.g. a 156 GB model with this machine half full is split by layers. A model running this way takes a slot of the worker even when it fits here; several models can run with tensor parallelism at once, each on its own slot, but they share the link and the memory bandwidth while they generate at the same time.
 
@@ -322,7 +380,8 @@ Generation and load are the same as on 0.40.3 within the noise, so the merge did
 
 ## Known limits
 
-- The RPC server has no authentication: keep the worker on a direct cable and add the firewall rule.
+- The RPC server has no authentication: keep the worker on a direct cable and add the firewall rule. With `--allow-lan` the RPC port is open on the local network too, limited to this machine only by the firewall rule.
+- A loaded model stays on the route it started on: unplugging the cable under a model loaded over it is the same as the worker stopping (next item). The worker gives that model up after a few seconds and frees its memory; the model's next load takes the local network when the worker was added with `--allow-lan`.
 - A model placed on the worker only (policy `worker-first` or the rule `worker`) does not fall back to this machine when the worker cannot take it at start; the request fails and the next one is placed again. A split model falls back to this machine as before.
 - When the worker stops while a split model is loaded, the request in flight fails once; the next request loads the model on this machine.
 - Loading over RPC is slower than from a local disk (the weights travel over the link at about 0.5 GB/s).

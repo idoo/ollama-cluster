@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+
+	"github.com/ollama/ollama/cluster"
 )
 
 // hostFacts describes one machine of the cluster: the worker, collected over
@@ -41,6 +43,15 @@ type hostFacts struct {
 	GUISession  bool // the user has a console session, so a LaunchAgent can run
 	SleepOff    bool // system sleep is disabled (Thunderbolt has no wake-on-LAN)
 	RDMAEnabled bool // RDMA over Thunderbolt is enabled (rdma_ctl), devices listed by ibv_devices
+	TBBridge    bool // the "Thunderbolt Bridge" hardware port exists
+
+	// CableAddr is the IPv4 address of the cluster.CableService network
+	// service, empty when the service does not exist (macOS only).
+	CableAddr string
+
+	// TBActive reports that a Thunderbolt/USB4 network port has a link now:
+	// a cable to another computer is plugged.
+	TBActive bool
 }
 
 // workerFactsScript prints the facts of the machine it runs on as key=value
@@ -66,6 +77,15 @@ if [ "$(uname -s)" = Darwin ]; then
   /usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate 2>/dev/null | grep -q enabled && echo "appfirewall=yes"
   [ "$(stat -f %Su /dev/console 2>/dev/null)" = "$(id -un)" ] && echo "guisession=yes"
   [ "$(pmset -g 2>/dev/null | awk '$1=="sleep"{print $2; exit}')" = 0 ] && echo "sleepoff=yes"
+  hwports=$(networksetup -listallhardwareports 2>/dev/null)
+  echo "$hwports" | grep -q '^Hardware Port: Thunderbolt Bridge$' && echo "tbbridge=yes"
+  # The bridge (bridge0) and the "Thunderbolt N" ports under it show
+  # "status: active" only while a cable to another computer is plugged.
+  for d in $(echo "$hwports" | awk '/^Hardware Port:/{p=$0} /^Device:/{if (p ~ /^Hardware Port: Thunderbolt/) print $2}'); do
+    if ifconfig "$d" 2>/dev/null | grep -q 'status: active'; then echo "tbactive=yes"; break; fi
+  done
+  cableaddr=$(networksetup -getinfo "` + cluster.CableService + `" 2>/dev/null | sed -n 's/^IP address: //p' | head -1)
+  [ -n "$cableaddr" ] && echo "cableaddr=$cableaddr"
   ibv_devices 2>/dev/null | grep -q rdma_ && echo "rdma=yes"
 else
   echo "os=linux"
@@ -101,6 +121,13 @@ else
   echo "memtotal=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)"
   echo "memavail=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)"
   echo "infiniband=$(test -d /dev/infiniband && echo yes)"
+  for n in /sys/class/net/*; do
+    case ${n##*/} in
+      thunderbolt*) ;;
+      *) [ "$(basename "$(readlink "$n/device/driver" 2>/dev/null)")" = thunderbolt-net ] || continue ;;
+    esac
+    if [ "$(cat "$n/operstate" 2>/dev/null)" = up ]; then echo "tbactive=yes"; break; fi
+  done
 fi
 echo "diskfree=$(df -Pk "$HOME" | awk 'NR==2{print $4}')"
 echo "docker=$(docker info --format '{{.ServerVersion}}' 2>/dev/null)"
@@ -172,6 +199,12 @@ func parseWorkerFacts(out string) *hostFacts {
 			f.SleepOff = v == "yes"
 		case "rdma":
 			f.RDMAEnabled = v == "yes"
+		case "tbbridge":
+			f.TBBridge = v == "yes"
+		case "tbactive":
+			f.TBActive = v == "yes"
+		case "cableaddr":
+			f.CableAddr = v
 		}
 	}
 	f.Interfaces = parseRemoteInterfaces(ifaces)

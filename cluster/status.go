@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -32,8 +34,12 @@ type WorkerStatus struct {
 	Version  string `json:"version"`
 	LlamaCpp string `json:"llama_cpp"`
 
-	// Endpoint is the RPC host:port the worker listens on.
+	// Endpoint is the RPC host:port of the first RPC server.
 	Endpoint string `json:"endpoint"`
+
+	// Addrs are the addresses of the worker's routes it listens on now: an
+	// address is missing while its cable is unplugged or its network is off.
+	Addrs []string `json:"addrs,omitempty"`
 
 	// Running reports whether the RPC server process is up.
 	Running bool `json:"running"`
@@ -134,10 +140,32 @@ type RemoteDevice struct {
 	Integrated  bool   `json:"integrated,omitempty"`
 }
 
+// RouteState is what a check found about one route of a worker.
+type RouteState struct {
+	Route
+
+	// Up reports whether this machine has LocalAddr on an interface now: an
+	// unplugged cable or a network that is off takes the address away. A
+	// route without LocalAddr counts as up.
+	Up bool `json:"up"`
+
+	// Used marks the route the check went over.
+	Used bool `json:"used,omitempty"`
+
+	// Error is why the worker did not answer on a route that was tried.
+	Error string `json:"error,omitempty"`
+}
+
 // WorkerCheck is the result of checking one worker before using it.
 type WorkerCheck struct {
+	// Worker is the worker as reached over the route the check used
+	// (Worker.Via): its Addr, LocalAddr and Kind are those of that route.
 	Worker Worker        `json:"worker"`
 	Status *WorkerStatus `json:"status,omitempty"`
+
+	// Routes is what the check found on each route of the worker, best
+	// first.
+	Routes []RouteState `json:"routes,omitempty"`
 
 	// Usable is true when the worker answers, runs the same build and its
 	// RPC server is up.
@@ -226,23 +254,188 @@ func (e *LocalNetworkError) Fix() string {
 		"(AllowedWiFiLocalNetworkAddresses on Wi-Fi, macOS 15.5 or later) and restart the Mac.", e.Worker.Addr)
 }
 
-// CheckWorker probes a worker and decides whether this server can use it.
-func CheckWorker(ctx context.Context, w Worker) WorkerCheck {
-	c := WorkerCheck{Worker: w}
-
-	st, err := ProbeWorker(ctx, w)
+// LinkedAddrs are the IP addresses of the interfaces of this machine that
+// are up and have a link. macOS takes the address off an interface whose
+// cable is unplugged; Linux keeps it, so there an interface without carrier
+// is skipped. The main Ollama and the worker both tell from it which of
+// their routes exist right now.
+func LinkedAddrs() []string {
+	ifaces, err := net.Interfaces()
 	if err != nil {
-		var lne *LocalNetworkError
-		if errors.As(err, &lne) {
-			c.Problem, c.Fix = lne.Problem(), lne.Fix()
-			return c
+		return nil
+	}
+	var addrs []string
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagRunning == 0 {
+			continue
 		}
-		c.Problem = fmt.Sprintf("worker %s does not answer on %s (%v). Check that it is powered on and the direct cable is connected.", w.Label(), w.StatusAddr(), err)
-		c.Fix = "ollama cluster doctor"
+		ifAddrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range ifAddrs {
+			if ipNet, ok := a.(*net.IPNet); ok {
+				addrs = append(addrs, ipNet.IP.String())
+			}
+		}
+	}
+	return addrs
+}
+
+// localAddrs is LinkedAddrs; tests replace it.
+var localAddrs = LinkedAddrs
+
+// probe fetches the status of a worker over its first route. Tests replace
+// it to tell the routes of one worker apart.
+var probe = ProbeWorker
+
+// routeUp reports whether this machine has the address of its end of the
+// route now. A route without one cannot be told, so it counts as up.
+func routeUp(r Route, local []string) bool {
+	if r.LocalAddr == "" {
+		return true
+	}
+	want := net.ParseIP(r.LocalAddr)
+	return slices.ContainsFunc(local, func(a string) bool {
+		ip := net.ParseIP(a)
+		return ip != nil && ip.Equal(want)
+	})
+}
+
+// routeEndpoints are the RPC endpoints of the worker on all its routes.
+func routeEndpoints(w Worker) []string {
+	var eps []string
+	for _, r := range w.Routes() {
+		eps = append(eps, w.Via(r).Endpoint())
+	}
+	return eps
+}
+
+// routeHeadStart is how long a route has to answer before the next one is
+// tried next to it. A cable answers within milliseconds; when its other end
+// is down, the local network must not wait out the probe timeout, or the
+// caller's deadline is gone before the route that works is asked.
+var routeHeadStart = 250 * time.Millisecond
+
+// CheckWorker probes a worker and decides whether this server can use it.
+// It goes over the best route that is up: the cable while it is plugged, the
+// local network while it is not.
+func CheckWorker(ctx context.Context, w Worker) WorkerCheck {
+	routes := w.Routes()
+	local := localAddrs()
+	states := make([]RouteState, len(routes))
+	anyUp := false
+	for i, r := range routes {
+		states[i] = RouteState{Route: r, Up: routeUp(r, local)}
+		anyUp = anyUp || states[i].Up
+	}
+	var try []int
+	for i := range routes {
+		// a container may not see the interfaces of its host, so when no
+		// route looks up all of them are tried
+		if !anyUp || states[i].Up {
+			try = append(try, i)
+		}
+	}
+
+	type answer struct {
+		route int
+		st    *WorkerStatus
+		err   error
+	}
+	answers := make(chan answer, len(try))
+	started, pending := 0, 0
+	var headStart <-chan time.Time
+	startNext := func() {
+		i := try[started]
+		started++
+		pending++
+		go func() {
+			st, err := probe(ctx, w.Via(routes[i]))
+			answers <- answer{i, st, err}
+		}()
+		headStart = nil
+		if started < len(try) {
+			headStart = time.After(routeHeadStart)
+		}
+	}
+
+	var blocked *LocalNetworkError
+	for started < len(try) || pending > 0 {
+		if pending == 0 {
+			startNext()
+		}
+		select {
+		case a := <-answers:
+			pending--
+			if a.err == nil {
+				// the first route that answers is used; the better ones that
+				// are still silent had their head start
+				states[a.route].Used = true
+				for _, i := range try[:started] {
+					if i != a.route && states[i].Error == "" {
+						states[i].Error = fmt.Sprintf("no answer within %s", routeHeadStart)
+					}
+				}
+				c := checkStatus(w.Via(routes[a.route]), a.st)
+				c.Routes = states
+				return c
+			}
+			err := a.err
+			var lne *LocalNetworkError
+			if errors.As(err, &lne) {
+				if blocked == nil {
+					blocked = lne
+				}
+				err = lne.Err
+			}
+			states[a.route].Error = err.Error()
+			if started < len(try) {
+				// a route that failed gives up the rest of its head start
+				startNext()
+			}
+		case <-headStart:
+			startNext()
+		}
+	}
+
+	c := WorkerCheck{Worker: w.Via(routes[0]), Routes: states, Fix: "ollama cluster doctor"}
+	if blocked != nil {
+		c.Problem, c.Fix = blocked.Problem(), blocked.Fix()
 		return c
 	}
-	c.Status = st
+	c.Problem = unreachableProblem(w, states)
+	return c
+}
 
+// unreachableProblem says why no route of the worker answered: an unplugged
+// cable for a cable route that was not tried, the error for each route that
+// was.
+func unreachableProblem(w Worker, states []RouteState) string {
+	var parts []string
+	hint := ""
+	for _, s := range states {
+		cable := s.Kind != RouteLAN
+		switch {
+		case s.Error != "":
+			parts = append(parts, fmt.Sprintf("worker %s does not answer on %s (%s)", w.Label(), w.Via(s.Route).StatusAddr(), s.Error))
+			if cable {
+				hint = " Check that it is powered on and the direct cable is connected."
+			} else if hint == "" {
+				hint = " Check that it is powered on and on the same network as this machine."
+			}
+		case cable:
+			parts = append(parts, fmt.Sprintf("the cable to worker %s is not connected (this machine has no address %s)", w.Label(), s.LocalAddr))
+		default:
+			parts = append(parts, fmt.Sprintf("this machine is not on the local network of worker %s (it has no address %s)", w.Label(), s.LocalAddr))
+		}
+	}
+	return strings.Join(parts, "; ") + "." + hint
+}
+
+// checkStatus decides whether a worker that answered can be used.
+func checkStatus(w Worker, st *WorkerStatus) WorkerCheck {
+	c := WorkerCheck{Worker: w, Status: st}
 	switch {
 	case st.LlamaCpp != LlamaCppVersion:
 		c.Problem = fmt.Sprintf("worker %s runs llama.cpp %s, this Ollama needs %s.", w.Label(), st.LlamaCpp, LlamaCppVersion)
@@ -332,20 +525,22 @@ var (
 	lastState = map[string]string{}
 )
 
-// logTransition logs a worker state only when it changes, so the device
-// refresh before every model load does not flood the log.
-func logTransition(c WorkerCheck) {
-	state := "usable"
+// logTransition logs the state of the worker called label only when it
+// changes, so the device refresh before every model load does not flood the
+// log. The route in use is part of the state: a switch between the cable and
+// the local network is logged once.
+func logTransition(label string, c WorkerCheck) {
+	endpoint := c.Worker.Endpoint()
+	state := "usable|" + endpoint
 	if !c.Usable {
 		state = c.Problem
 	} else if c.Busy {
-		state = "busy"
+		state = "busy|" + endpoint
 	}
 
-	key := c.Worker.Endpoint()
 	stateMu.Lock()
-	prev, seen := lastState[key]
-	lastState[key] = state
+	prev, seen := lastState[label]
+	lastState[label] = state
 	stateMu.Unlock()
 	if seen && prev == state {
 		return
@@ -353,18 +548,36 @@ func logTransition(c WorkerCheck) {
 
 	switch {
 	case !c.Usable:
-		slog.Warn("cluster worker skipped, models load on this machine only", "worker", c.Worker.Label(), "problem", c.Problem, "fix", c.Fix)
+		slog.Warn("cluster worker skipped, models load on this machine only", "worker", label, "problem", c.Problem, "fix", c.Fix)
 	case c.Busy:
-		slog.Info("cluster worker busy, all its RPC servers hold a model", "worker", c.Worker.Label(), "endpoint", key)
+		slog.Info("cluster worker busy, all its RPC servers hold a model", "worker", label, "endpoint", endpoint)
 	default:
 		var total, free uint64
 		for _, d := range c.Status.Devices {
 			total += d.TotalMemory
 			free += d.FreeMemory
 		}
-		slog.Info("cluster worker available", "worker", c.Worker.Label(), "endpoint", key,
+		slog.Info("cluster worker available"+fallbackNote(c), "worker", label, "endpoint", endpoint,
 			"transport", c.Status.TransportLabel(), "total", format.HumanBytes2(total), "available", format.HumanBytes2(free))
 	}
+}
+
+// fallbackNote says why a worker that has a cable was reached over the local
+// network; it is empty when the check used the best route.
+func fallbackNote(c WorkerCheck) string {
+	if c.Worker.Kind != RouteLAN {
+		return ""
+	}
+	for _, r := range c.Routes {
+		switch {
+		case r.Used || r.Kind == RouteLAN:
+		case !r.Up:
+			return ", reached over the local network: the cable is not connected"
+		default:
+			return ", reached over the local network: it does not answer over the cable"
+		}
+	}
+	return ""
 }
 
 // Devices returns the devices of all usable workers. It returns nothing when
@@ -380,8 +593,9 @@ func Devices(ctx context.Context) []ml.DeviceInfo {
 	}
 
 	var devices []ml.DeviceInfo
-	for _, c := range cachedChecks(ctx, cfg) {
-		logTransition(c)
+	workers := cfg.ActiveWorkers()
+	for i, c := range cachedChecks(ctx, cfg) {
+		logTransition(workers[i].Label(), c)
 		devices = append(devices, c.DeviceInfos()...)
 	}
 	return devices
@@ -395,6 +609,10 @@ var (
 type cachedCheck struct {
 	check WorkerCheck
 	at    time.Time
+
+	// endpoints are the RPC endpoints of the worker on all its routes: a
+	// model may have been loaded over another route than the check used.
+	endpoints []string
 }
 
 // cachedChecks reuses recent worker checks: the scheduler refreshes devices
@@ -405,7 +623,8 @@ func cachedChecks(ctx context.Context, cfg *Config) []WorkerCheck {
 	checks := make([]WorkerCheck, len(workers))
 	var wg sync.WaitGroup
 	for i, w := range workers {
-		key := w.Endpoint() + "|" + w.StatusAddr()
+		endpoints := routeEndpoints(w)
+		key := strings.Join(endpoints, ",") + "|" + strconv.Itoa(w.statusPort())
 		checkCacheMu.Lock()
 		cached, ok := checkCache[key]
 		checkCacheMu.Unlock()
@@ -423,7 +642,7 @@ func cachedChecks(ctx context.Context, cfg *Config) []WorkerCheck {
 			defer wg.Done()
 			c := checkAfterRelease(ctx, w)
 			checkCacheMu.Lock()
-			checkCache[key] = cachedCheck{check: c, at: time.Now()}
+			checkCache[key] = cachedCheck{check: c, at: time.Now(), endpoints: endpoints}
 			checkCacheMu.Unlock()
 			checks[i] = c
 		}()
@@ -459,7 +678,7 @@ func Released(endpoints []string) {
 
 	checkCacheMu.Lock()
 	for key, c := range checkCache {
-		if slices.Contains(endpoints, c.check.Worker.Endpoint()) {
+		if slices.ContainsFunc(c.endpoints, func(ep string) bool { return slices.Contains(endpoints, ep) }) {
 			delete(checkCache, key)
 		}
 	}
@@ -470,10 +689,18 @@ func Released(endpoints []string) {
 // llama-server of this Ollama released it is checked again for up to
 // releaseGrace.
 func checkAfterRelease(ctx context.Context, w Worker) WorkerCheck {
-	ep := w.Endpoint()
+	// the model that exited used the route that was up when it loaded, so a
+	// release on any route of the worker counts
+	eps := routeEndpoints(w)
 	c := CheckWorker(ctx, w)
+	var at time.Time
+	ok := false
 	releasedMu.Lock()
-	at, ok := released[ep]
+	for _, ep := range eps {
+		if t, has := released[ep]; has && (!ok || t.After(at)) {
+			at, ok = t, true
+		}
+	}
 	releasedMu.Unlock()
 	if !ok {
 		return c
@@ -490,8 +717,10 @@ func checkAfterRelease(ctx context.Context, w Worker) WorkerCheck {
 	// the release is settled once the worker is free or the grace is over
 	if !c.Busy || !time.Now().Before(deadline) {
 		releasedMu.Lock()
-		if released[ep].Equal(at) {
-			delete(released, ep)
+		for _, ep := range eps {
+			if t, has := released[ep]; has && !t.After(at) {
+				delete(released, ep)
+			}
 		}
 		releasedMu.Unlock()
 	}
@@ -556,17 +785,21 @@ func VerifyEndpoints(ctx context.Context, endpoints []string) error {
 		return err
 	}
 
-	byEndpoint := map[string]Worker{}
-	for _, w := range cfg.ActiveWorkers() {
-		byEndpoint[w.Endpoint()] = w
-	}
 	for _, ep := range endpoints {
-		w, ok := byEndpoint[ep]
+		// the endpoint names the route the model was planned on, so the
+		// worker is checked over that route only
+		w, ok := cfg.WorkerByEndpoint(ep)
 		if !ok {
 			return fmt.Errorf("worker %s is no longer configured", ep)
 		}
 		c := CheckWorker(ctx, w)
-		logTransition(c)
+		label := w.Label()
+		for _, cw := range cfg.ActiveWorkers() {
+			if slices.Contains(routeEndpoints(cw), ep) {
+				label = cw.Label()
+			}
+		}
+		logTransition(label, c)
 		if !c.Usable {
 			return fmt.Errorf("%s Run: %s", c.Problem, c.Fix)
 		}

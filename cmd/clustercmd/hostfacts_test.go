@@ -1,6 +1,10 @@
 package clustercmd
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/ollama/ollama/cluster"
+)
 
 // Captured 2026-11-22 with workerFactsScript on an M1 Max (local sh -s) and
 // an M1 MacBook Air (over SSH).
@@ -15,6 +19,9 @@ memavail=3342608
 appfirewall=yes
 guisession=yes
 sleepoff=yes
+tbbridge=yes
+tbactive=yes
+cableaddr=10.100.48.2
 diskfree=116444092
 docker=
 nvruntime=0
@@ -98,12 +105,15 @@ func TestWorkerFactsDarwin(t *testing.T) {
 	if !f.AppFirewall || !f.GUISession || !f.SleepOff || f.RDMAEnabled || f.Docker != "" {
 		t.Fatalf("mac flags: %+v", f)
 	}
+	if !f.TBBridge || !f.TBActive || f.CableAddr != "10.100.48.2" {
+		t.Fatalf("cable: %+v", f)
+	}
 	if len(f.Interfaces) != 1 || f.Interfaces[0].Name != "en0" || f.Interfaces[0].Port != "" || f.Interfaces[0].RDMADev != "" {
 		t.Fatalf("interfaces: %+v", f.Interfaces)
 	}
 
 	h := parseWorkerFacts(darwinHeadSample)
-	if h.GPU != "Apple M1 Max" || h.SleepOff || h.Docker != "29.8.2" || len(h.Interfaces) != 2 || h.Interfaces[1].Net.String() != "192.168.138.0/23" {
+	if h.GPU != "Apple M1 Max" || h.SleepOff || h.Docker != "29.8.2" || len(h.Interfaces) != 2 || h.Interfaces[1].Net.String() != "192.168.138.0/23" || h.TBBridge || h.TBActive || h.CableAddr != "" {
 		t.Fatalf("head: %+v", h)
 	}
 }
@@ -190,16 +200,23 @@ func TestLinkAdvice(t *testing.T) {
 	bridge.Port = portBridge
 	tb := iface("en2", "10.0.7.2/24", "")
 	tb.Port = portThunderbolt
-	if linkAdvice(linkPair{Local: bridge, Remote: tb, Kind: linkDirect}) == "" {
-		t.Fatal("bridge0 must get advice")
+	if linkAdvice(linkPair{Local: bridge, Remote: tb, Kind: cluster.RouteDirect}, true) == "" {
+		t.Fatal("bridge0 must get advice where RDMA is enabled")
+	}
+	if a := linkAdvice(linkPair{Local: bridge, Remote: tb, Kind: cluster.RouteDirect}, false); a != "" {
+		t.Fatalf("without RDMA the bridge is fine: %s", a)
 	}
 	self := iface("en2", "169.254.10.2/16", "")
 	self.Port = portThunderbolt
-	if linkAdvice(linkPair{Local: self, Remote: tb, Kind: linkDirect}) == "" {
+	if linkAdvice(linkPair{Local: self, Remote: tb, Kind: cluster.RouteDirect}, false) == "" {
 		t.Fatal("169.254 must get advice")
 	}
 	tb2 := iface("en2", "10.0.7.1/24", "rdma_en2")
-	if a := linkAdvice(linkPair{Local: tb2, Remote: tb, Kind: linkRDMA}); a != "" {
+	if a := linkAdvice(linkPair{Local: tb2, Remote: tb, Kind: cluster.RouteRDMA}, true); a != "" {
 		t.Fatalf("static Thunderbolt port needs no advice: %s", a)
+	}
+	lan := iface("en0", "192.168.1.6/24", "")
+	if a := linkAdvice(linkPair{Local: lan, Remote: lan, Kind: cluster.RouteLAN}, true); a != "" {
+		t.Fatalf("the LAN needs no cable advice: %s", a)
 	}
 }

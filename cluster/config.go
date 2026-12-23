@@ -19,6 +19,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -63,10 +64,26 @@ const (
 	PlaceTensor = "tensor" // across this machine and the worker with tensor parallelism, else as the policy says
 )
 
+// Kinds of route between this machine and a worker, best first.
+const (
+	RouteRDMA   = "rdma"   // a direct cable with RDMA on both ends
+	RouteDirect = "direct" // a direct cable without RDMA (Thunderbolt or USB4, TCP)
+	RouteLAN    = "lan"    // a shared local network
+)
+
+// CableService is the macOS network service 'ollama cluster add' creates on
+// the Thunderbolt Bridge port of both Macs. It gives the cable between them
+// a fixed address next to the self-assigned one of the system's own service.
+const CableService = "Ollama cluster"
+
 // Config is the persistent cluster setup.
 type Config struct {
 	Workers   []Worker   `json:"workers,omitempty"`
 	Locations []Location `json:"locations,omitempty"`
+
+	// CableService records that 'add' created the CableService network
+	// service on this machine, so removing the last worker deletes it.
+	CableService bool `json:"cable_service,omitempty"`
 
 	// Policy is PolicyAuto (default), PolicySpread or PolicyWorkerFirst.
 	Policy string `json:"policy,omitempty"`
@@ -101,13 +118,28 @@ type Worker struct {
 	// SSH is the user@host used by `ollama cluster` to manage the worker.
 	SSH string `json:"ssh,omitempty"`
 
-	// Addr is the address of the worker on the direct link. The RPC server
-	// has no authentication, so it only ever listens on this address.
+	// Addr is the address of the worker on its best route: the direct cable
+	// when there is one, else the local network. The RPC server has no
+	// authentication, so the worker listens only on the addresses of its
+	// routes.
 	Addr string `json:"addr"`
 
-	// LocalAddr is the address of this machine on the same link; the worker
-	// firewall admits only this address.
+	// LocalAddr is the address of this machine on the same route; the worker
+	// firewall admits only the addresses of this machine on its routes.
 	LocalAddr string `json:"local_addr,omitempty"`
+
+	// Kind is the kind of the route Addr is on: RouteRDMA, RouteDirect or
+	// RouteLAN. Empty for workers added before it was recorded.
+	Kind string `json:"link,omitempty"`
+
+	// LAN is the same worker on the local network, set when it was added
+	// with --allow-lan next to a direct cable. Models go over it while the
+	// cable is unplugged.
+	LAN *Route `json:"lan,omitempty"`
+
+	// CableService records that 'add' created the CableService network
+	// service on the worker, so 'remove' deletes it.
+	CableService bool `json:"cable_service,omitempty"`
 
 	RPCPort    int `json:"rpc_port,omitempty"`
 	StatusPort int `json:"status_port,omitempty"`
@@ -140,6 +172,14 @@ type Worker struct {
 	Arch string `json:"arch,omitempty"`
 }
 
+// Route is one way to a worker: the address of the worker and the address of
+// this machine on the same cable or network.
+type Route struct {
+	Kind      string `json:"kind,omitempty"`
+	Addr      string `json:"addr"`
+	LocalAddr string `json:"local_addr,omitempty"`
+}
+
 // Location is a directory holding Hugging Face repository copies. Locations
 // are ordered from the best (fastest) to the worst.
 type Location struct {
@@ -158,6 +198,46 @@ func (w Worker) Endpoint() string {
 // StatusAddr is the host:port of the worker status server.
 func (w Worker) StatusAddr() string {
 	return net.JoinHostPort(w.Addr, strconv.Itoa(w.statusPort()))
+}
+
+// Routes are the ways to the worker, best first: the route of Addr, then the
+// local network when the worker has both.
+func (w Worker) Routes() []Route {
+	routes := []Route{{Kind: w.Kind, Addr: w.Addr, LocalAddr: w.LocalAddr}}
+	if w.LAN != nil && w.LAN.Addr != "" && w.LAN.Addr != w.Addr {
+		routes = append(routes, Route{Kind: RouteLAN, Addr: w.LAN.Addr, LocalAddr: w.LAN.LocalAddr})
+	}
+	return routes
+}
+
+// Via returns the worker as it is reached over r: Addr, LocalAddr and Kind
+// are those of r and it has no other route, so Endpoint, StatusAddr and
+// everything built on them name that route.
+func (w Worker) Via(r Route) Worker {
+	w.Addr, w.LocalAddr, w.Kind, w.LAN = r.Addr, r.LocalAddr, r.Kind, nil
+	return w
+}
+
+// Addrs are the addresses of the worker on all its routes, best first: the
+// addresses the worker listens on.
+func (w Worker) Addrs() []string {
+	var addrs []string
+	for _, r := range w.Routes() {
+		addrs = append(addrs, r.Addr)
+	}
+	return addrs
+}
+
+// HeadAddrs are the addresses of this machine on the routes to the worker:
+// the only sources the worker firewall admits.
+func (w Worker) HeadAddrs() []string {
+	var addrs []string
+	for _, r := range w.Routes() {
+		if r.LocalAddr != "" && !slices.Contains(addrs, r.LocalAddr) {
+			addrs = append(addrs, r.LocalAddr)
+		}
+	}
+	return addrs
 }
 
 func (w Worker) rpcPort() int {
@@ -229,11 +309,14 @@ func (w Worker) System() string {
 	return w.OS
 }
 
-// WorkerByEndpoint returns the active worker with the RPC endpoint ep.
+// WorkerByEndpoint returns the active worker that has the RPC endpoint ep on
+// one of its routes, as it is reached over that route.
 func (c *Config) WorkerByEndpoint(ep string) (Worker, bool) {
 	for _, w := range c.ActiveWorkers() {
-		if w.Endpoint() == ep {
-			return w, true
+		for _, r := range w.Routes() {
+			if via := w.Via(r); via.Endpoint() == ep {
+				return via, true
+			}
 		}
 	}
 	return Worker{}, false

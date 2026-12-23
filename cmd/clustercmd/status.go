@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -57,7 +58,12 @@ func printStatus(m *mainOllama) {
 		case !c.Usable:
 			fmt.Printf("  %-26s PROBLEM: %s\n  %-26s Fix: %s\n", c.Worker.Label(), c.Problem, "", c.Fix)
 		default:
-			fmt.Printf("  worker %-19s %s, %s, %s\n", c.Worker.Label(), c.Worker.Endpoint(), c.Status.TransportLabel(), busyState(c))
+			parts := []string{c.Worker.Endpoint()}
+			if route := routeInUse(configuredWorker(&st.Config, c.Worker), c.Worker); route != "" {
+				parts = append(parts, route)
+			}
+			parts = append(parts, c.Status.TransportLabel(), busyState(c))
+			fmt.Printf("  worker %-19s %s\n", c.Worker.Label(), strings.Join(parts, ", "))
 		}
 	}
 	if len(st.Config.Workers) == 0 {
@@ -286,6 +292,28 @@ func doctorWorker(ctx context.Context, r *report, m *mainOllama, c cluster.Worke
 	default:
 		r.ok(name, fmt.Sprintf("%s %s, Ollama %s, %s", w.Label(), w.Endpoint(), c.Status.Version, busyState(c)))
 	}
+	// The check carries only the route it used; the firewall and the route
+	// rows are about every route the worker was added with.
+	conf := configuredWorker(&m.status.Config, w)
+	tbActive := false
+	if cableIdle(conf, c) {
+		// The check knows only that the cable address is missing here, not
+		// whether a cable is plugged.
+		if f := localFacts(ctx); f != nil {
+			tbActive = f.TBActive
+		}
+	}
+	for _, row := range routeRows(conf, c, tbActive) {
+		switch row.Level {
+		case "ok":
+			r.ok("Route", row.Value)
+		case "warn":
+			r.warn("Route", row.Value, row.Why, row.Fix)
+		default:
+			r.info("Route", row.Value)
+			r.explain(row.Why, row.Fix)
+		}
+	}
 	rdmaFix := "check /dev/infiniband and memlock on both machines; docker logs of the worker show the RDMA lines"
 	if osName == "darwin" {
 		rdmaFix = "RDMA needs macOS 26.2 or later and Thunderbolt 5 on both Macs, 'rdma_ctl enable' once in Recovery, 'ibv_devinfo -d rdma_enX' showing PORT_ACTIVE, and the address on the Thunderbolt port enX, not on bridge0"
@@ -366,24 +394,179 @@ func doctorWorker(ctx context.Context, r *report, m *mainOllama, c cluster.Worke
 			r.info("App firewall", "not checked")
 		}
 	}
-	if w.LocalAddr != "" {
-		switch firewallState(ctx, rm, w) {
+	if head := conf.HeadAddrs(); len(head) > 0 {
+		// the fix is one script with pipes, so it goes to ssh as one word
+		fix := "ssh -t " + w.SSH + " " + shellQuote(firewallFixCommand(conf))
+		switch firewallState(ctx, rm, conf) {
 		case fwPresent:
-			r.ok("Firewall", "worker ports only for "+w.LocalAddr)
+			r.ok("Firewall", "worker ports only for "+strings.Join(head, ", "))
 		case fwOutdated:
-			fix := "ssh -t " + w.SSH + " " + firewallFixCommand(w)
-			if osName == "linux" {
-				fix = "ssh -t " + w.SSH + " 'sudo iptables -I " + firewallRule(w) + " && sudo iptables -D " + legacyFirewallRule(w) + "'"
-			}
 			r.warn("Firewall", "outdated rule", "The firewall rule on the worker leaves the ports of the extra RPC servers and of tensor parallelism open.", fix)
 		case fwAbsent:
-			r.warn("Firewall", "no rule", fmt.Sprintf("The worker listens only on the cable address %s, but any host on that link can use it (no authentication).", w.Addr), "ssh -t "+w.SSH+" "+firewallFixCommand(w))
+			r.warn("Firewall", "no rule", fmt.Sprintf("The worker listens only on %s, but any host there can use it (no authentication).", routeAddrs(conf)), fix)
 		case fwUnsupported:
 			r.warn("Firewall", "no firewall tool", "The worker has no iptables, nft or pf, so nothing limits its ports to this machine.", "install nftables or iptables on the worker, then: ollama cluster doctor")
 		default:
 			r.info("Firewall", "not checked (sudo on the worker asks for a password)")
 		}
 	}
+}
+
+// configuredWorker is the worker of a check as the configuration has it,
+// with all its routes; the check carries only the route it used.
+func configuredWorker(cfg *cluster.Config, w cluster.Worker) cluster.Worker {
+	for _, cw := range cfg.Workers {
+		if w.Name != "" && cw.Name == w.Name || w.SSH != "" && cw.SSH == w.SSH {
+			return cw
+		}
+	}
+	return w
+}
+
+func isCable(kind string) bool {
+	return kind == cluster.RouteRDMA || kind == cluster.RouteDirect
+}
+
+// routeWords names a kind of route; a worker added before kinds were
+// recorded has none.
+func routeWords(kind string) string {
+	switch kind {
+	case cluster.RouteDirect:
+		return "cable (Thunderbolt/USB4)"
+	case cluster.RouteRDMA:
+		return "cable, RDMA"
+	case cluster.RouteLAN:
+		return "local network"
+	}
+	return ""
+}
+
+// routeInUse names the route a check went over, and says when that is the
+// local network only because the cable of the worker is unplugged.
+func routeInUse(conf, used cluster.Worker) string {
+	words := routeWords(used.Kind)
+	if used.Kind == cluster.RouteLAN && isCable(conf.Kind) {
+		words += ", cable not connected"
+	}
+	return words
+}
+
+// routeLabel is a route in a doctor row: what it is and the worker address.
+func routeLabel(rt cluster.Route) string {
+	switch {
+	case isCable(rt.Kind):
+		return "cable " + rt.Addr
+	case rt.Kind == cluster.RouteLAN:
+		return "local network " + rt.Addr
+	}
+	return rt.Addr
+}
+
+// routeAddrs lists the addresses the worker listens on, each with what it
+// is on, so a local network address is never called a cable.
+func routeAddrs(conf cluster.Worker) string {
+	var parts []string
+	for _, rt := range conf.Routes() {
+		switch {
+		case isCable(rt.Kind):
+			parts = append(parts, "the cable address "+rt.Addr)
+		case rt.Kind == cluster.RouteLAN:
+			parts = append(parts, "the local network address "+rt.Addr)
+		default:
+			parts = append(parts, "the address "+rt.Addr)
+		}
+	}
+	return strings.Join(parts, " and ")
+}
+
+// routeState is what the check found on one configured route. A check from
+// a server that reports no routes went over the address it carries.
+func routeState(c cluster.WorkerCheck, rt cluster.Route) cluster.RouteState {
+	for _, s := range c.Routes {
+		if s.Addr == rt.Addr {
+			return s
+		}
+	}
+	return cluster.RouteState{Route: rt, Used: len(c.Routes) == 0 && c.Status != nil && rt.Addr == c.Worker.Addr}
+}
+
+// cableIdle reports whether the worker has a cable the check did not go
+// over and that does not look connected from the addresses of this machine.
+func cableIdle(conf cluster.Worker, c cluster.WorkerCheck) bool {
+	if !isCable(conf.Kind) {
+		return false
+	}
+	s := routeState(c, conf.Routes()[0])
+	return !s.Used && !s.Up
+}
+
+// cableHint says which cable to plug. Only Thunderbolt and USB4 cables carry
+// a network between two Macs; an RDMA link elsewhere has its own cable.
+func cableHint(conf cluster.Worker, kind string) string {
+	if kind == cluster.RouteRDMA && conf.System() != "darwin" {
+		return "connect the direct cable between the machines"
+	}
+	return "plug a Thunderbolt 3/4/5 or USB4 cable between the machines; a USB-C charging cable is USB 2.0 and carries no network"
+}
+
+// routeRow is one "Route" row of doctor; Level is "ok", "info" or "warn".
+type routeRow struct {
+	Level, Value, Why, Fix string
+}
+
+// routeRows says for each configured route of a worker whether models go
+// over it now and, when they do not, why. tbActive is whether a Thunderbolt
+// or USB4 cable has a link on this machine; the check only knows whether
+// this machine has the cable address.
+func routeRows(conf cluster.Worker, c cluster.WorkerCheck, tbActive bool) []routeRow {
+	routes := conf.Routes()
+	states := make([]cluster.RouteState, len(routes))
+	used := false
+	for i, rt := range routes {
+		states[i] = routeState(c, rt)
+		used = used || states[i].Used
+	}
+	again := "ollama cluster add <user@host> (runs the setup again)"
+	if conf.SSH != "" {
+		again = "ollama cluster add " + conf.SSH + " (runs the setup again)"
+	}
+
+	var rows []routeRow
+	for _, s := range states {
+		label := routeLabel(s.Route)
+		cable := isCable(s.Kind)
+		linked := s.Up || tbActive
+		switch {
+		case s.Used:
+			rows = append(rows, routeRow{Level: "ok", Value: label + ", in use"})
+
+		// No route answers: the Worker row holds the problem, these rows
+		// add what is known about each route.
+		case !used && cable && linked:
+			rows = append(rows, routeRow{Level: "info", Value: label + ", connected, no answer"})
+		case !used && cable:
+			rows = append(rows, routeRow{Level: "info", Value: label + ", not connected", Fix: cableHint(conf, s.Kind)})
+		case !used:
+			rows = append(rows, routeRow{Level: "info", Value: label + ", no answer"})
+
+		// Models go over the local network although the worker has a cable.
+		case cable && linked:
+			why := fmt.Sprintf("The cable is connected, but this machine has no address %s on it.", s.LocalAddr)
+			if s.Error != "" {
+				why = fmt.Sprintf("The cable is connected, but the worker does not answer on %s (%s).", s.Addr, s.Error)
+			}
+			if c.Status != nil && !slices.Contains(c.Status.Addrs, s.Addr) {
+				why += fmt.Sprintf(" The worker has no cable address yet (it does not listen on %s).", s.Addr)
+			}
+			rows = append(rows, routeRow{Level: "warn", Value: label + ", connected, worker does not answer", Why: why, Fix: again})
+		case cable:
+			rows = append(rows, routeRow{Level: "info", Value: "cable not connected, models go over the local network (slower loading)", Fix: cableHint(conf, s.Kind)})
+
+		default:
+			rows = append(rows, routeRow{Level: "info", Value: label + ", fallback"})
+		}
+	}
+	return rows
 }
 
 // doctorWorkerScript prints key=value lines about the worker service and
