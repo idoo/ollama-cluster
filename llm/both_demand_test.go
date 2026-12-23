@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -17,12 +18,14 @@ type flowSim struct {
 	out     float64
 	running []flowRun
 	pending []*bothWaiter
-	old     bool // the rule before sustained demand
+	old     bool          // the rule before sustained demand
+	prompt  func() string // the prompt of the next request; nil: none
 }
 
 type flowRun struct {
-	end  time.Time
-	side int
+	end    time.Time
+	a      bothAssignment
+	prompt string
 }
 
 func newFlowSim(t *testing.T, n int, here, worker float64) *flowSim {
@@ -52,6 +55,14 @@ func (s *flowSim) arrive(prompt string) {
 	s.pending = append(s.pending, w)
 }
 
+// next is the prompt of the next request. Called with b.mu held.
+func (s *flowSim) next() string {
+	if s.prompt == nil {
+		return ""
+	}
+	return s.prompt()
+}
+
 // schedule runs the hand-out and starts what it handed out. Called with
 // b.mu held.
 func (s *flowSim) schedule() {
@@ -67,7 +78,7 @@ func (s *flowSim) schedule() {
 			if a.side < 0 {
 				s.t.Fatalf("request failed: %v", a.err)
 			}
-			s.running = append(s.running, flowRun{end: s.now.Add(time.Duration(s.out / s.speed[a.side] * float64(time.Second))), side: a.side})
+			s.running = append(s.running, flowRun{end: s.now.Add(time.Duration(s.out / s.speed[a.side] * float64(time.Second))), a: a, prompt: a.prompt})
 		default:
 			kept = append(kept, w)
 		}
@@ -75,8 +86,9 @@ func (s *flowSim) schedule() {
 	s.pending = kept
 }
 
-// step ends the run that finishes first and returns its side. Called with
-// b.mu held.
+// step ends the run that finishes first the way production ends a run that
+// won (finish, then the side remembers its prompt) and returns its side.
+// Called with b.mu held.
 func (s *flowSim) step() int {
 	first := 0
 	for i, r := range s.running {
@@ -87,8 +99,10 @@ func (s *flowSim) step() int {
 	r := s.running[first]
 	s.running = append(s.running[:first], s.running[first+1:]...)
 	s.now = r.end
-	s.b.inflight[r.side]--
-	return r.side
+	s.b.clearJob(r.a.job)
+	s.b.finishLocked(r.a, bothMetrics{}, true)
+	s.b.rememberPrompt(r.a.side, r.prompt)
+	return r.a.side
 }
 
 // run lets callers callers ask for d of fake time (again after every answer
@@ -101,14 +115,14 @@ func (s *flowSim) run(callers int, d time.Duration, flowing bool, from, until ti
 	defer b.mu.Unlock()
 	start := s.now
 	for range callers {
-		s.arrive("")
+		s.arrive(s.next())
 	}
 	s.schedule()
 	var tokens float64
 	for len(s.running) > 0 && s.now.Sub(start) < d {
 		rate := 0.0
 		for _, r := range s.running {
-			rate += s.speed[r.side]
+			rate += s.speed[r.a.side]
 		}
 		was := s.now.Sub(start)
 		s.step()
@@ -117,7 +131,7 @@ func (s *flowSim) run(callers int, d time.Duration, flowing bool, from, until ti
 			tokens += rate * (hi - lo).Seconds()
 		}
 		if flowing {
-			s.arrive("")
+			s.arrive(s.next())
 		}
 		s.schedule()
 		if each != nil {
@@ -152,6 +166,57 @@ func TestBothSteadyFlowReachesSum(t *testing.T) {
 		if newRate < 0.95*sum {
 			t.Errorf("r = %v: %.0f tok/s, want at least 95 %% of %.0f", r, newRate, sum)
 		}
+	}
+}
+
+// The same flow of 2N callers whose prompts share a 400-byte system text
+// and differ in a short tail, with the sides remembering prompts as in
+// production: the worker has the system text cached and this machine has
+// nothing at first, and still this machine is full within 3 rounds (or the
+// 2 s the average of demand needs at least to pass 1.1 N, whichever is
+// later) and the composite reaches 95 % of the sum. A comparison of cached
+// bytes never moved a request here, since the worker always had the longer
+// prefix.
+func TestBothSteadyFlowSharedPrefix(t *testing.T) {
+	system := strings.Repeat("You are a helpful agent. ", 16) // 400 bytes
+	for _, r := range []float64{3, 7.6} {
+		s := newFlowSim(t, 16, 30, 30*r)
+		asked := 0
+		s.prompt = func() string {
+			asked++
+			return system + fmt.Sprintf("caller %d asks", asked)
+		}
+		round := time.Duration(s.out / s.speed[bothRemote] * float64(time.Second))
+		settle := max(3*round, 2*time.Second)
+		tokens := s.run(32, 13*round, true, 3*round, 13*round, func(at time.Duration) {
+			if at >= settle && s.b.inflight[bothLocal] != 16 {
+				t.Errorf("r = %v: this machine runs %d at %v, want 16 from %v on", r, s.b.inflight[bothLocal], at, settle)
+			}
+		})
+		if s.b.inflight[bothLocal] != 16 {
+			t.Errorf("r = %v: this machine runs %d at the end, want 16", r, s.b.inflight[bothLocal])
+		}
+		rate := tokens / (10 * round).Seconds()
+		sum := 16 * (s.speed[bothLocal] + s.speed[bothRemote])
+		t.Logf("r = %v, shared prefix: %.0f tok/s, %.0f %% of the sum %.0f", r, rate, 100*rate/sum, sum)
+		if rate < 0.95*sum {
+			t.Errorf("r = %v: %.0f tok/s, want at least 95 %% of %.0f", r, rate, sum)
+		}
+	}
+}
+
+// A run that ends through the production path records the moment its slot
+// became free; the second-run grace depends on it.
+func TestBothFinishedRunRecordsFreeSlot(t *testing.T) {
+	s := newFlowSim(t, 16, 30, 90)
+	b := s.b
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	s.arrive("")
+	s.schedule()
+	s.step()
+	if len(b.freeAt[bothRemote]) != 1 || !b.freeAt[bothRemote][0].Equal(s.now) {
+		t.Errorf("free moments after a run ended: %v, want [%v]", b.freeAt[bothRemote], s.now)
 	}
 }
 
@@ -211,8 +276,10 @@ func TestBothSustainedDemandEnds(t *testing.T) {
 	}
 }
 
-// Under sustained demand a turn whose context is cached on the better side
-// stays there; one without a cache advantage moves.
+// Under sustained demand a turn whose long context is cached on the better
+// side stays there: reading it again here takes longer than its answer.
+// A request that shares only the system text with what the better side
+// served moves.
 func TestBothSustainedDemandKeepsConversations(t *testing.T) {
 	b := newHedgeBoth(t, &hedgeSide{name: "here", behave: answerNever}, &hedgeSide{name: "worker", behave: answerNever}, 16)
 	b.mu.Lock()
@@ -225,11 +292,12 @@ func TestBothSustainedDemandKeepsConversations(t *testing.T) {
 	b.promptSpeed, b.hasPromptSpeed = [2]float64{480, 1100}, [2]bool{true, true}
 	b.demandAvg, b.sustained = 40, true
 	b.inflight = [2]int{0, 16}
-	turnA := strings.Repeat("a", 80000)
-	turnB, turnC := longPrompt+"next turn of B", longPrompt+"next turn of C"
-	b.prompts[bothRemote] = []string{longPrompt}
+	system := strings.Repeat("You are a helpful agent. ", 16)
+	fresh := system + "a new question"
+	turnB, turnC := system+longPrompt+"next turn of B", system+longPrompt+"next turn of C"
+	b.prompts[bothRemote] = []string{system + longPrompt}
 	var ws []*bothWaiter
-	for _, p := range []string{turnA, turnB, turnC} {
+	for _, p := range []string{fresh, turnB, turnC} {
 		w := &bothWaiter{ch: make(chan bothAssignment, 1), pin: -1, prompt: p}
 		ws = append(ws, w)
 		b.queue = append(b.queue, w)
@@ -237,8 +305,10 @@ func TestBothSustainedDemandKeepsConversations(t *testing.T) {
 	b.demandAt = time.Time{} // keep the set average
 	b.now = func() time.Time { return time.Unix(1, 0) }
 	b.schedule()
-	if a := <-ws[0].ch; a.side != bothLocal {
-		t.Errorf("the request without a cache went %s", bothSideNames[a.side])
+	if len(ws[0].ch) == 0 {
+		t.Error("the request sharing only the system text was not moved")
+	} else if a := <-ws[0].ch; a.side != bothLocal {
+		t.Errorf("the request sharing only the system text went %s", bothSideNames[a.side])
 	}
 	if len(ws[1].ch)+len(ws[2].ch) != 0 {
 		t.Error("a turn cached on the worker was moved here")

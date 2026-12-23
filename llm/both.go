@@ -118,10 +118,14 @@ type bothRunner struct {
 	demandAt    time.Time // last update; zero before the first
 	sustained   bool
 	now         func() time.Time // the clock of the average and of second runs; tests replace it
-	// freeSince is per side when it last stopped being full; zero while
-	// full. Under sustained demand a second run takes only a slot that has
-	// stayed free for bothSecondGrace.
-	freeSince [2]time.Time
+	// freeAt holds per side when each of its free slots became free, oldest
+	// first; gap is the average time a slot stood free before a request
+	// that came after took it, the gap of the flow. Under sustained demand
+	// a second run takes a slot only after it has stood free twice that; a
+	// free slot without a moment was never used and is open.
+	freeAt    [2][]time.Time
+	gap       [2]float64
+	hasGap    [2]bool
 	overdueAt time.Time                      // when the overdue timer fires; zero when not armed
 	launch    func(req *bothReq, r *bothRun) // starts a second run; nil: its own goroutine (tests replace it)
 	closed    bool                           // Close ran: every request fails at once
@@ -754,12 +758,14 @@ func (b *bothRunner) loadedSpeed(side int) float64 {
 	return b.speedAlone[side] * math.Pow(float64(b.parallel), bothLoadedExponent)
 }
 
-// forget drops the speeds and the cached prompts of a side, for a worker
-// side that is new. Called with b.mu held.
+// forget drops the speeds, the cached prompts and the free-slot moments
+// and gap of a side, for a worker side that is new. Called with b.mu held.
 func (b *bothRunner) forget(side int) {
 	b.hasAlone[side], b.hasLoaded[side] = false, false
 	b.hasPromptSpeed[side] = false
 	b.prompts[side] = nil
+	b.freeAt[side] = nil
+	b.gap[side], b.hasGap[side] = 0, false
 }
 
 // commonPrefix is the length in bytes of the common start of a and b.
@@ -893,6 +899,22 @@ func (b *bothRunner) next(side int) float64 {
 // assign gives a waiting request to a side. Called with b.mu held.
 func (b *bothRunner) assign(w *bothWaiter, side int) {
 	b.inflight[side]++
+	if len(b.freeAt[side]) > 0 {
+		// the time this slot stood free is a sample of the flow's gap, when
+		// the request came after the slot became free; a slot a waiting
+		// request took at once says nothing about it, and such zeros would
+		// pull the average below the gaps callers leave. A sample is bounded
+		// like the grace it feeds: a pause of the flow is no gap.
+		freed := b.freeAt[side][0]
+		b.freeAt[side] = b.freeAt[side][1:]
+		if w.arrived.After(freed) {
+			g := min(b.now().Sub(freed).Seconds(), bothGapMax)
+			if b.hasGap[side] {
+				g = 0.8*b.gap[side] + 0.2*g
+			}
+			b.gap[side], b.hasGap[side] = g, true
+		}
+	}
 	b.starts[side]++
 	s := b.local
 	if side == bothRemote {
@@ -987,7 +1009,7 @@ func (b *bothRunner) schedule() {
 			i++
 		}
 	}
-	b.markFree()
+	b.trimFree()
 	if b.hedge && !b.sustained {
 		// A free slot serves the older of the oldest waiting request and the
 		// oldest run that qualifies for a second run, in the order a single
@@ -1009,20 +1031,36 @@ func (b *bothRunner) schedule() {
 	if b.hedge {
 		b.startSeconds(up, time.Time{})
 	}
-	b.markFree()
+	b.trimFree()
 }
 
-// markFree keeps per side when it last stopped being full. Called with b.mu
-// held.
-func (b *bothRunner) markFree() {
-	for side := range b.freeSince {
-		switch {
-		case b.inflight[side] >= b.parallel:
-			b.freeSince[side] = time.Time{}
-		case b.freeSince[side].IsZero():
-			b.freeSince[side] = b.now()
+// slotFreed notes that a slot of side became free. Called with b.mu held.
+func (b *bothRunner) slotFreed(side int) {
+	b.freeAt[side] = append(b.freeAt[side], b.now())
+}
+
+// trimFree keeps no more free moments than a side has free slots, the
+// oldest dropped first. Called with b.mu held.
+func (b *bothRunner) trimFree() {
+	for side := range b.freeAt {
+		if over := len(b.freeAt[side]) - max(b.parallel-b.inflight[side], 0); over > 0 {
+			b.freeAt[side] = b.freeAt[side][over:]
 		}
 	}
+}
+
+// bothGapMax bounds a gap sample and the grace time, in seconds.
+const bothGapMax = 5.0
+
+// secondGrace is how long the oldest free slot of a side must have stood
+// free before a second run takes it under sustained demand: twice the gap
+// of the flow, 0.25 s to 5 s. Called with b.mu held.
+func (b *bothRunner) secondGrace(side int) time.Duration {
+	g := bothSecondGrace.Seconds()
+	if b.hasGap[side] {
+		g = min(max(2*b.gap[side], g), bothGapMax)
+	}
+	return time.Duration(g * float64(time.Second))
 }
 
 // preemptAge is the age a waiting request needs to take a second run's
@@ -1132,14 +1170,23 @@ func (b *bothRunner) assignWaiting(localUp, remoteUp bool) {
 		}
 		if b.room(other) && b.sustained {
 			// Under sustained demand the request that moves is slower, but
-			// everyone behind it is faster: the other side takes the last
-			// waiting request whose prompt is not cached better on the
-			// better side, so conversations stay where their context is.
+			// everyone behind it is faster. The other side takes the last
+			// waiting request unless reading its prompt again there would
+			// take longer than writing its answer there: a shared system
+			// prompt never keeps a request, a long conversation cached on
+			// the better side stays where its context is. The prompt times
+			// are those of the request's own uncached part, without what is
+			// ahead of it; a side without a prompt speed costs nothing extra.
 			moved := false
+			timed := b.promptSpeedOf(other) > 0 && b.promptSpeedOf(better) > 0
 			for k := len(idx) - 1; k >= 0; k-- {
 				w := b.queue[idx[k]]
-				if b.cachedBytes(better, w.prompt) <= b.cachedBytes(other, w.prompt) {
-					if !take(idx[k], other, "tail, sustained demand", "average", b.demandAvg) {
+				extra := 0.0
+				if timed {
+					extra = b.promptCostOf(other, w.prompt) - b.promptCostOf(better, w.prompt)
+				}
+				if thereOut := b.output(w) / b.loadedSpeed(other); extra <= thereOut {
+					if !take(idx[k], other, "tail, sustained demand", "average", b.demandAvg, "extra_prompt", extra, "there_output", thereOut) {
 						return
 					}
 					moved = true
@@ -1297,6 +1344,7 @@ func (b *bothRunner) finishLocked(a bothAssignment, m bothMetrics, release bool)
 	// after it, nothing else runs now
 	alone := a.aloneStart && a.seq == b.starts[side] && b.inflight[side] == 1
 	if release {
+		b.slotFreed(side)
 		b.inflight[side]--
 	}
 	// fewer tokens than a calibration measure only the start of a stream:
@@ -1484,6 +1532,8 @@ func (b *bothRunner) preemptSecond(side int, arrived time.Time) bool {
 			continue
 		}
 		r.released.Store(true)
+		// its request may get a second run again later
+		req.second = false
 		b.clearJob(r.a.job)
 		r.cancel()
 		req.mu.Unlock()
@@ -1526,19 +1576,19 @@ func (b *bothRunner) startSeconds(up [2]bool, olderThan time.Time) {
 			continue
 		}
 		// Under sustained demand a slot goes to a second run only once it
-		// has stayed free for the grace time: in a flow the caller just
-		// answered asks again within milliseconds and gets it; when the flow
-		// stops the slots stay free and the stragglers are started again.
-		if b.sustained && b.inflight[y] < b.parallel {
-			if open := b.freeSince[y].Add(bothSecondGrace); b.freeSince[y].IsZero() || b.now().Before(open) {
-				if !b.freeSince[y].IsZero() {
-					later(open)
-				}
-				continue
-			}
-		}
+		// has stood free for the grace time, each slot by its own moment:
+		// in a flow the callers just answered ask again within the gap and
+		// take the slots; when the flow stops the slots stay free and the
+		// stragglers are started again. A free slot without a moment was
+		// never used and is open.
 		x := 1 - y
 		for b.inflight[y] < b.parallel {
+			if b.sustained && len(b.freeAt[y]) >= b.parallel-b.inflight[y] {
+				if open := b.freeAt[y][0].Add(b.secondGrace(y)); b.now().Before(open) {
+					later(open)
+					break
+				}
+			}
 			req, next := b.secondCandidate(x, y)
 			later(next)
 			if req == nil || (!olderThan.IsZero() && !req.arrived.Before(olderThan)) {
@@ -1669,6 +1719,10 @@ func (b *bothRunner) startSecond(req *bothReq, side int) {
 		return
 	}
 	b.inflight[side]++
+	// the oldest recorded slot is taken, unless a never used one was open
+	if len(b.freeAt[side]) > b.parallel-b.inflight[side] {
+		b.freeAt[side] = b.freeAt[side][1:]
+	}
 	b.starts[side]++
 	a := bothAssignment{
 		side: side, s: s, seq: b.starts[side],
