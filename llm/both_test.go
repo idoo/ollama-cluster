@@ -22,14 +22,14 @@ import (
 // are left to the nil embedded interface and panic.
 type fakeSide struct {
 	LlamaServer
-	loadErr  error
-	gate     chan struct{} // when set, a completion waits for it
-	calls    atomic.Int32
-	exited   atomic.Bool
+	loadErr   error
+	gate      chan struct{} // when set, a completion waits for it
+	calls     atomic.Int32
+	exited    atomic.Bool
 	failGone  bool // a completion fails without output, as a runner that is gone
 	failAlive bool // a completion fails without output while the runner still reports alive
-	closed   atomic.Bool
-	vram     uint64
+	closed    atomic.Bool
+	vram      uint64
 	// tps is the decode rate a calibration and a finished request report; 0
 	// makes a calibration fail and a request report no metrics
 	tps         int
