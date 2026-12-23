@@ -13,7 +13,7 @@ The same commands also keep GGUF models from Hugging Face as plain repository co
 - Ollama sees each worker device as an extra GPU with library `RPC` (`RPC0[10.100.48.2:50052]`). The scheduler adds `--rpc` only to runners placed on a worker.
 - A model that goes to the worker as a whole does not use RPC: the worker starts `llama-server` itself and this machine sends it the requests through the worker's status port, so only text crosses the link. See [A model that runs on the worker itself](#a-model-that-runs-on-the-worker-itself).
 - **Ollama never depends on the second machine.** Before every load the worker is checked; a worker that is down, runs another build or already holds a model is skipped and the model loads on this machine. The check is repeated right before llama-server starts. A model that was placed with the worker but loaded here only because the worker failed that last check is not left here until it unloads: Ollama checks the worker again (after 30 s, doubling with each such fallback of the model in a row, up to 30 min) and, once it is back with a free slot, reloads the model on its next request so it is placed again. `ollama cluster status` and the `/cluster` page mark such a model.
-- Policy `auto` (default): a worker is used only when the model does not fit here, counting memory that unloading other models would free. Policy `spread` (or `OLLAMA_SCHED_SPREAD=1`) splits every model. Policy `worker-first` sends models from a given size to the worker first. Memory can be kept free on the first machine, and single models can have their own rule; see [Where models go](#where-models-go). A request can force a split or the first machine with the option `cluster_split: true|false`.
+- Policy `auto` (default): with one worker, a model runs whole on the faster of the two machines that has room for it, else whole on the other one; only a model that fits on neither is split. Which machine is faster is measured, not assumed ([Where models go](#where-models-go)); until it has been measured a worker is used only when the model does not fit here, counting memory that unloading other models would free. Policy `spread` (or `OLLAMA_SCHED_SPREAD=1`) splits every model. Policy `worker-first` sends models from a given size to the worker first. Memory can be kept free on the first machine, and single models can have their own rule. A request can force a split or the first machine with the option `cluster_split: true|false`.
 - The RPC server serves one client at a time, so one worker holds one split model. Other models load on the first machine meanwhile.
 
 ## Requirements
@@ -331,10 +331,10 @@ Linux backends: CUDA (NVIDIA, `nvidia-smi`), ROCm (AMD, `amd-smi` or `rocm-smi`)
 | `ollama cluster status` | machines, free memory, worker state, where loaded models sit, locations |
 | `ollama cluster ls [filter] [--files]` | every model with parameters, quantization, trained context, capabilities, whether it fits this machine or needs the worker (estimate), and where its files are: the Ollama store or a repository copy |
 | `ollama cluster ps` | loaded models with memory per machine, context in use, parallel slots, active requests and when they unload; free memory and state of each machine |
-| `ollama cluster policy` | shows or sets where models go: `policy set auto\|spread\|worker-first [--from GB] [--keep-free-here GB]`, `policy tensor on\|off`, `policy model <name> here\|split\|worker\|tensor\|auto` |
+| `ollama cluster policy` | shows or sets where models go: `policy set auto\|spread\|worker-first [--from GB] [--keep-free-here GB]`, `policy tensor on\|off`, `policy model <name> here\|split\|worker\|tensor\|both\|auto` |
 | `ollama cluster doctor [--fix]` | checks the container, locations, model links, worker, transport, firewall and the fallbacks of the last 24 h; `--fix` relinks models to the best copy |
 | `ollama cluster mv <model>... <location\|store>` | moves the files of rarely used models to another location and leaves links, so they free the fast disk and keep working; `store` brings them back ([Move models to another disk](#move-models-to-another-disk)) |
-| `ollama cluster bench <model>` | load time and the two llama-bench tests, pp512 (prompt processing) and tg128 (generation), on this machine alone, split, on the worker first and with tensor parallelism, cold and warm (warm: mean ± standard deviation of 3 runs); a model that cannot fit here alone is not tried here |
+| `ollama cluster bench <model>` | load time and the two llama-bench tests, pp512 (prompt processing) and tg128 (generation), on this machine alone, split, on the worker first and with tensor parallelism, cold and warm (warm: mean ± standard deviation of 3 runs); a model that cannot fit here alone is not tried here. `--only here,worker` compares the two machines and saves the result for the policy `auto` ([Where models go](#where-models-go)) |
 | `ollama cluster upgrade [--image ...]` | after an update: recreates Ollama when its image tag points to a newer build and brings the workers to the same image; other settings (also the context limit) stay as they are |
 | `ollama cluster remove` | removes the worker, takes it out of the configuration and recreates the Ollama container exactly as it was before `add` |
 
@@ -362,12 +362,37 @@ The worker process gets one `--addr` per route, best first: `ollama cluster work
 
 | Setting | Effect |
 |---|---|
-| `policy set auto` (default) | a model that fits here stays here, a larger one is split |
+| `policy set auto` (default) | a model runs whole on the faster machine that has room, else whole on the other one; one that fits on neither is split, the faster machine filled first (below) |
 | `policy set spread` | every model is split across all machines |
 | `policy set worker-first --from 30` | models of 30 GB and more go to the worker: the whole model when it fits there (nothing of it here), otherwise split with the worker filled first; smaller models stay here |
 | `policy set <any> --keep-free-here 40` | 40 GB of this machine stay free for other software: a model that does not fit in the rest is split, and the split leaves those 40 GB free |
 | `policy tensor on` | every model without a rule of its own runs with tensor parallelism across both machines (see below); `off` goes back to the policy |
 | `policy model <name> here\|split\|worker\|tensor\|both` | a rule for one model that wins over the policy and over `policy tensor`; `auto` removes it |
+
+### The faster machine first
+
+Two machines are rarely equal, and the one Ollama runs on is not always the faster one. A model that only fits here by habit then answers at the speed of the slower machine, and a model that does not fit here is split by layers, which is slower than either machine alone. So under `auto`, with one worker that runs models itself, the placement of a model without a rule is, in this order:
+
+1. the whole model on the faster machine, in memory that is free there now;
+2. the whole model on the other machine, in memory free there now, so a loaded model is not unloaded while one machine has room;
+3. the whole model on this machine after unloading idle models here;
+4. split across both, the faster machine filled first.
+
+The worker counts as the faster machine when it generates at least 1.15 times as fast. The two machines are compared with `ollama cluster bench <model> --only here,worker`: the model is measured warm on this machine alone and whole on the worker, and the rates are saved in `speeds.json` next to `cluster.json`. `ollama cluster add` runs this by itself at the end with the smallest local GGUF model of at most 2.5 GB (`--no-bench` skips it), and every load of a model with the rule `both` records the speeds of its two sides. The median over the models compared in the last 30 days counts. `ollama cluster status` shows `speed: 7.7x this machine (qwen2.5:0.5b: 415 against 54 tok/s, just now)` per worker, and `ollama cluster doctor` warns while the machines were never compared. Until then `auto` keeps models here as before, with one difference: a model that cannot fit here but fits on the worker goes there whole instead of being split.
+
+The first load of a model on the worker sends its file there (4.9 GB: 7 s over Thunderbolt, about 2 min over a USB 2.0 cable, about 10 min over Wi-Fi). `auto` therefore sends a model to a faster worker only when the route to it is a direct cable or the worker already has the file; otherwise the model stays here and the log says how to send it (`ollama cluster policy model <name> worker`). The log line of every placement names its reason, e.g. `placing model on the cluster worker ... reason="the worker generates 7.7 times as fast as this machine"`.
+
+Measured between an M1 Max (this machine, its GPU busy with another program that night) and an M5 Max (worker) over a Thunderbolt cable, models without a rule, one request, 256 tokens:
+
+| Model | Never compared (runs here) | After the comparison (runs on the worker) |
+|---|---:|---:|
+| qwen2.5:0.5b | 88-98 tok/s | 408-409 tok/s |
+| Qwen3.5-4B Q4_K_M | 20-21 tok/s | 119-120 tok/s |
+| llama3.1:8b | 30-31 tok/s (measured with the rule `here`) | 90 tok/s |
+
+The comparison itself took 19 s. The three models were loaded on the worker at once and took 9 GB of the 22 GB free there; this machine stayed free for the next model.
+
+The second step of the order was checked the same night with a comparison written by hand, so that this machine counted as the faster one while it had 5 GiB free: qwen2.5:0.5b and Qwen3.5-4B stayed here, and llama3.1:8b (6.6 GiB) had no room here and went whole to the worker (`reason="this machine has no room without unloading another model"`, 94 tok/s) instead of unloading the other two. Three models then answered from the two machines.
 
 How it reaches llama-server: a model placed only on the worker runs there on a llama-server of its own (next section); when the worker's build cannot do that, it starts here with `--device RPC0[...]`. For a split model, memory kept free here is passed as a per-device `--fit-target`. llama-server lists worker devices first and fits layers from the last device, so this machine is filled up to its target and the worker takes the rest. The worker serves several models at once (see [Several models on the worker](#several-models-on-the-worker)); when all its RPC slots hold a model, a model that would be split with it loads here as under `auto`. `ollama cluster ps` and the `/cluster` page show `worker (native)` for a model the worker runs itself and `worker` for one that runs here with all its layers on the worker.
 
@@ -544,7 +569,7 @@ Generation and load are the same as on 0.40.3 within the noise, so the merge did
 - A model loaded through RPC stays on the route it started on (a runner of its own on the worker does not: its requests take the route that is up). Unplugging the cable under a model loaded over it, or plugging a USB-C cable in again so that it gets other addresses, closes nothing on the connection. After 6 seconds without the route both sides give the model up: the worker stops its RPC server and frees the memory, and this machine stops the runner of the model, so a request in flight fails instead of waiting until TCP gives up. The next request loads the model again: over the cable when it is back, over the local network when the worker was added with `--allow-lan`, else on this machine. A link that comes back within the 6 seconds is left alone.
 - One request is not made faster by the second machine; several at once are ([The same model on both machines](#the-same-model-on-both-machines)).
 - The cluster places models that llama-server runs, that is GGUF files. A model the Ollama library ships as safetensors for Ollama's own engine (`qwen3.5:4b` on a Mac, November 2026) has no such file; its GGUF from Hugging Face works: `ollama pull hf.co/unsloth/Qwen3.5-4B-GGUF:Q4_K_M`.
-- A model placed on the worker only (policy `worker-first` or the rule `worker`) does not fall back to this machine when the worker cannot take it at start; the request fails and the next one is placed again. A split model falls back to this machine as before.
+- A model placed on the worker only by the policy `worker-first` or the rule `worker` does not fall back to this machine when the worker cannot take it at start; the request fails and the next one is placed again. A model that `auto` placed whole on the worker loads on this machine instead when it fits here (also after unloading idle models), and `auto` keeps it off that worker for 10 minutes; one that does not fit here fails with the worker's error. A split model falls back to this machine as before. When the worker's runner of such a model ends on its own while the worker stays reachable (out of memory there, a crash), the request in flight fails once and `auto` keeps the model off that worker for 10 minutes as well.
 - When the worker stops while a split model is loaded, the request in flight fails once; the next request loads the model on this machine.
 - Loading over RPC is slower than from a local disk (the weights travel over the link at about 0.5 GB/s, and no faster than the cable: a USB 2.0 cable between two Macs is 480 Mb/s).
 - One worker holds one split model at a time.
