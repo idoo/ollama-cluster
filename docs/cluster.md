@@ -262,7 +262,7 @@ The same two Macs, a Thunderbolt cable between them (link 40 Gb/s: the M1 Max ha
 | llama3.1:8b | runner of its own on the worker | Thunderbolt | 7 s the first time | 91.8-92.2 tok/s |
 | llama3.1:8b | runner of its own, 4 slots, 4-16 requests at once | Thunderbolt | | 237-256 tok/s in total |
 | llama3.1:8b | runner of its own, 8 slots (`OLLAMA_NUM_PARALLEL=8`), 8-16 requests at once | Thunderbolt | | 451-455 tok/s in total |
-| llama3.1:8b | runner of its own, 16 slots, 16-32 requests at once | Thunderbolt | | 538-540 tok/s in total |
+| llama3.1:8b | runner of its own, 16 slots, 16-32 requests at once | Thunderbolt | | 530-568 tok/s in total |
 | llama3.1:8b | the head alone (rule `here`), one request | | 1 s | 30-31 tok/s |
 | llama3.1:8b | the head alone, 4 / 8 / 16 slots, all filled | | | 66 / 131 / 186 tok/s in total |
 | qwen2.5:0.5b | runner of its own on the worker | Thunderbolt | 4 s the first time | 408-417 tok/s |
@@ -283,6 +283,26 @@ On one Mac, with the worker on 127.0.0.1 of the M1 Max (what the RPC path costs 
 | qwen2.5:0.5b | runner of its own, 4 requests at once (`OLLAMA_NUM_PARALLEL=4`) | | 548 tok/s in total |
 | llama3.1:8b | runner of its own on the worker | 15 s the first time | 36.0-36.5 tok/s |
 | llama3.1:8b | llama-server started by hand, no cluster | | 30.9-35.8 tok/s |
+
+One machine against both, 16 slots per machine (`OLLAMA_NUM_PARALLEL=16`), 256 tokens per request, tokens per second in total, two passes. The head was shared with other work all night (load average 15 to 200, another model server holding 13 GB), so its own numbers move a lot:
+
+| Model | Requests at once | Worker alone | Head alone | `both` |
+|---|---:|---:|---:|---:|
+| qwen2.5:0.5b | 1 | 366-368 | 122-148 | 367-377 |
+| qwen2.5:0.5b | 16 | 2488-2504 | 651-778 | 2488-2524 |
+| qwen2.5:0.5b | 32 | 2476-2507 | 669-713 | 2330-2335 |
+| qwen2.5:0.5b | 64 | 2432-2518 | 726-778 | 2417-2589 |
+| qwen2.5:0.5b | 96 | 2526-2544 | 482-901 | 2343-2588 |
+| qwen2.5:0.5b | 480 | 2240-2298 | | 2628-2776 |
+| llama3.1:8b | 16-32 | 530-568 | 186 | 563 (placed on the worker: no room on the head) |
+| llama3.1:8b | 64-96 | 444-507 | | |
+| Qwen3.5-4B Q4_K_M (`hf.co/unsloth/Qwen3.5-4B-GGUF`) | 1 | 103-125 | 36-39 | 113-124 |
+| Qwen3.5-4B Q4_K_M | 16-96 | 450-528 | 175-176 | 527-548 (placed on the worker) |
+
+- With 480 requests queued `both` did 2628-2776 tok/s where the worker alone did 2240-2298 and the head alone, measured right after, 482: the sum of the two. With up to 96 requests it did what the worker does alone, within the spread between passes.
+- The worker of these runs was a build that still kept connections to its llama-server: with long queues 1-7 % of the requests of the "worker alone" runs failed (`runner: EOF`), fewer tokens were produced and counted. In the `both` runs the main Ollama sent such requests to this machine and none failed.
+- llama3.1:8b and Qwen3.5-4B with 16 slots did not fit on the head that night, so the rule `both` placed them on the worker alone; their `both` rows show that fallback. An earlier version of the hand-out, with room on the head, gave 573-581 tok/s for 64-96 llama3.1:8b requests and 685 for 64 Qwen3.5-4B requests (worker alone 470, head alone 176); the final version was not run with these models on both machines.
+- Qwen3.5-4B is a vision model: its projector (0.67 GB) went to the worker as a second file, and a question about a picture was answered there.
 
 What the rows say:
 
@@ -366,11 +386,13 @@ A model that does not fit on the worker is split as before, the worker filled fi
 
 ### The same model on both machines
 
-The rule `both` (`ollama cluster policy model <name> both`, or `"cluster_both": true` in the options of a request) loads the whole model twice: on this machine and, as a runner of its own, on the worker. Each side has the slots of `OLLAMA_NUM_PARALLEL`, so twice as many requests run at once. Requests wait in one queue and are handed out only when a machine has a free slot: the faster machine takes the next request in line; the slower one takes the last request in line, and only when that request finishes there sooner than it would after waiting for the faster machine. So a short queue runs on the faster machine alone, and with a long queue both machines are always full. The speed of each machine is measured with a short generation when the model loads and kept up to date from the requests it finishes; the log says `model on both machines: <side> generates at <n> tok/s`.
+The rule `both` (`ollama cluster policy model <name> both`, or `"cluster_both": true` in the options of a request) loads the whole model twice: on this machine and, as a runner of its own, on the worker. Each side has the slots of `OLLAMA_NUM_PARALLEL`, so twice as many requests run at once.
 
-It makes several requests that arrive together finish sooner than on one machine: agents that ask in parallel, a batch, one job cut into parts that are sent at once. One request alone runs on the faster machine and is not faster for the second one. No way was found to make one request faster with two machines over a link without RDMA: split by layers, the machines take turns; tensor parallelism waits for the link twice per layer; a draft model on the second machine loses to the same draft next to the model.
+Requests wait in one queue and are handed out only when a machine has a free slot. The machine whose next stream would be faster takes the next request in line. The other machine takes the last request in line, and only when that request finishes there sooner than it would after waiting for the faster machine, counted with the speed the slower machine has when all its slots are busy. So a short queue runs on the faster machine alone, and with a long queue both machines are always full. Each machine is measured with one short generation before the model answers its first request, and the speeds are kept up to date from the requests it finishes; the log says `model on both machines: <side> generates at <n> tok/s` and later `<m> tok/s per stream with all <N> slots busy`.
 
-It applies with one worker, when the model fits here and fits in the worker's free memory; otherwise the model is placed as without the rule. When the worker side fails to start or goes away, the model keeps answering from this machine and the worker side is started again in the background (after 30 s, then at doubling intervals up to 5 min). `ollama cluster ps` prints `both: here <size> + <name> <size>`.
+What it gives is the sum of the two machines on a long queue and nothing on a short one ([measured](#measured-between-two-macs-over-a-thunderbolt-cable)): agents that ask in parallel all the time, a large batch, one job cut into many parts. A batch of about as many requests as there are slots runs on the faster machine alone, because a request on the slower machine would still be running after the faster one has finished everything else. One request alone runs on the faster machine and is not faster for the second one. No way was found to make one request faster with two machines over a link without RDMA: split by layers, the machines take turns; tensor parallelism waits for the link twice per layer; a draft model on the second machine loses to the same draft next to the model. More slots on one machine give more than the second machine does: llama3.1:8b on an M5 Max went from 250 tok/s in total with 4 slots to 540 with 16.
+
+It applies with one worker, when the model fits here and fits in the worker's free memory. A model that does not fit here goes to the worker alone when it fits there, one that fits only here stays here, and otherwise it is placed as without the rule. When the worker side fails to start or goes away, the model keeps answering from this machine (a request that failed on the worker before it answered anything is sent here) and the worker side is started again in the background (after 30 s, then at doubling intervals up to 5 min). Embedding models are not doubled. `ollama cluster ps` prints `both: here <size> + <name> <size>`.
 
 ### Tensor parallelism
 
