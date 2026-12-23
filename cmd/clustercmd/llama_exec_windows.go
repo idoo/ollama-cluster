@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"syscall"
 )
 
 // execLlama runs the server and exits with its status: Windows cannot
@@ -22,3 +23,15 @@ func execLlama(bin string, args []string) error {
 	os.Exit(0)
 	return nil
 }
+
+// --where both is not offered on Windows (bothProblem); these keep the
+// build whole.
+func setProcessGroup(*exec.Cmd) {}
+
+func signalProcessGroup(cmd *exec.Cmd, _ syscall.Signal) {
+	if cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+}
+
+func processGroupAlive(*exec.Cmd) bool { return false }

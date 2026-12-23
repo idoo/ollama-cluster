@@ -529,9 +529,17 @@ OLLAMA_CLUSTER_WHERE). Flags that only concern the machine running the model
 does not take keeps the server here. SIGTERM stops the server on the worker
 and exits 0.
 
+--where both runs the server on this machine and on the worker at once:
+requests start on the faster machine alone, and the other one gets a share
+of them when the total of the real answers is higher with it; adapter scales
+and slot erasing go to both. It helps a caller that sends more requests at
+once than the faster machine can use.
+Both must run the same llama.cpp build; otherwise it chooses as auto.
+
 --install <path> writes a script for programs that take the path of the
-server binary.`,
+server binary (with --where, the script passes it).`,
 		example: `  ollama cluster llama -- -m model.gguf -c 8192 --port 8080
+  ollama cluster llama --where both -- -m model.gguf -c 32768 -np 32 --port 8080
   ollama cluster llama --install ~/bin/cluster-llama`,
 	},
 }

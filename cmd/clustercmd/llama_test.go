@@ -261,6 +261,16 @@ type fakeRunnerWorker struct {
 	last    string
 	deletes int
 	sse     chan struct{} // releases the second event of /completion
+	calls   []string      // requests to the runner's server, "METHOD /path?query"
+	// proxyHook, when set, sees each request to the runner's server first
+	// (path without its leading slash) and answers it when it returns true
+	proxyHook func(w http.ResponseWriter, r *http.Request, path string) bool
+}
+
+func (f *fakeRunnerWorker) called() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.calls)
 }
 
 func (f *fakeRunnerWorker) set(state, last string) {
@@ -312,6 +322,21 @@ func (f *fakeRunnerWorker) handler(t *testing.T) http.Handler {
 		io.WriteString(w, "load_tensors: loading model\n")
 	})
 	mux.HandleFunc("/v1/runners/{id}/proxy/{path...}", func(w http.ResponseWriter, r *http.Request) {
+		call := r.Method + " /" + r.PathValue("path")
+		if r.URL.RawQuery != "" {
+			call += "?" + r.URL.RawQuery
+		}
+		f.mu.Lock()
+		f.calls = append(f.calls, call)
+		hook := f.proxyHook
+		f.mu.Unlock()
+		if hook != nil && hook(w, r, r.PathValue("path")) {
+			return
+		}
+		if strings.HasPrefix(r.PathValue("path"), "slots/") {
+			io.WriteString(w, `{"id_slot":0}`)
+			return
+		}
 		switch "/" + r.PathValue("path") {
 		case "/health":
 			io.WriteString(w, `{"status":"ok"}`)
@@ -325,6 +350,11 @@ func (f *fakeRunnerWorker) handler(t *testing.T) http.Handler {
 			}
 			json.NewEncoder(w).Encode(list)
 		case "/completion":
+			body, _ := io.ReadAll(r.Body)
+			if !strings.Contains(string(body), `"stream":true`) {
+				io.WriteString(w, `{"content":"worker","timings":{"predicted_n":10,"predicted_per_second":50}}`)
+				return
+			}
 			w.Header().Set("Content-Type", "text/event-stream")
 			io.WriteString(w, "data: one\n\n")
 			w.(http.Flusher).Flush()
@@ -414,6 +444,13 @@ func startShim(t *testing.T, adapters int, where string) *shimHarness {
 	return startShimWith(t, adapters, where, []string{cluster.FeatureRunners, cluster.FeatureSlotSave})
 }
 
+// The worker's speed against this machine and its llama.cpp build (empty:
+// this machine's) for startShimWith; tests of --where both change them.
+var (
+	harnessRatio       = 3.1
+	harnessWorkerLlama = ""
+)
+
 // startShimWith runs the stand-in against a worker with these features,
 // with --extra arguments; --slot-save-path only for a worker with slot-save.
 func startShimWith(t *testing.T, adapters int, where string, features []string, extra ...string) *shimHarness {
@@ -427,12 +464,18 @@ func startShimWith(t *testing.T, adapters int, where string, features []string, 
 	w := cluster.Worker{Name: "work", Addr: "127.0.0.1", StatusPort: statusPort}
 
 	oldChecks, oldRatio, oldPoll := shimChecks, shimRatio, shimPoll
+	workerLlama := harnessWorkerLlama
+	if workerLlama == "" {
+		workerLlama = cluster.LlamaCppVersion
+	}
+	ratio := harnessRatio
 	shimChecks = func(context.Context) []cluster.WorkerCheck {
 		c := usableCheck(features...)
 		c.Worker = w
+		c.Status.LlamaCpp = workerLlama
 		return []cluster.WorkerCheck{c}
 	}
-	shimRatio = func(string) (float64, bool) { return 3.1, true }
+	shimRatio = func(string) (float64, bool) { return ratio, true }
 	shimPoll = 20 * time.Millisecond
 	t.Cleanup(func() { shimChecks, shimRatio, shimPoll = oldChecks, oldRatio, oldPoll })
 
@@ -635,18 +678,26 @@ func TestShimInstallScript(t *testing.T) {
 	record := filepath.Join(dir, "args")
 	exe := filepath.Join(dir, "it's ollama")
 	os.WriteFile(exe, []byte("#!/bin/sh\nfor a in \"$@\"; do echo \"$a\"; done > '"+record+"'\n"), 0o755)
-	script := shimScript(exe)
-	if strings.Contains(script, "llama-server") {
-		t.Errorf("script names llama-server: %s", script)
-	}
-	path := filepath.Join(dir, "server")
-	os.WriteFile(path, []byte(script), 0o755)
-	if err := exec.Command(path, "-m", "a b.gguf", "--port", "1").Run(); err != nil {
-		t.Fatal(err)
-	}
-	b, _ := os.ReadFile(record)
-	if got := strings.Split(strings.TrimSpace(string(b)), "\n"); !slices.Equal(got, []string{"cluster", "llama", "--", "-m", "a b.gguf", "--port", "1"}) {
-		t.Errorf("exec'd with %q", got)
+	for _, tt := range []struct {
+		where string
+		want  []string
+	}{
+		{"", []string{"cluster", "llama", "--", "-m", "a b.gguf", "--port", "1"}},
+		{"both", []string{"cluster", "llama", "--where", "both", "--", "-m", "a b.gguf", "--port", "1"}},
+	} {
+		script := shimScript(exe, tt.where)
+		if strings.Contains(script, "llama-server") {
+			t.Errorf("script names llama-server: %s", script)
+		}
+		path := filepath.Join(dir, "server")
+		os.WriteFile(path, []byte(script), 0o755)
+		if err := exec.Command(path, "-m", "a b.gguf", "--port", "1").Run(); err != nil {
+			t.Fatal(err)
+		}
+		b, _ := os.ReadFile(record)
+		if got := strings.Split(strings.TrimSpace(string(b)), "\n"); !slices.Equal(got, tt.want) {
+			t.Errorf("exec'd with %q, want %q", got, tt.want)
+		}
 	}
 }
 

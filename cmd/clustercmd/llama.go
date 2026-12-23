@@ -218,21 +218,21 @@ func llamaCmd() *cobra.Command {
 		Short: "Stand in for llama.cpp's server: run it on the worker when that is faster",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if install != "" {
-				return installShim(install)
+				return installShim(install, where)
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 			defer stop()
 			return runShim(ctx, shimOptions{where: where, local: local, args: args, stdout: os.Stdout, stderr: os.Stderr})
 		},
 	}
-	cmd.Flags().StringVar(&where, "where", "", "auto, worker or here (default auto, or OLLAMA_CLUSTER_WHERE)")
+	cmd.Flags().StringVar(&where, "where", "", "auto, worker, here or both (default auto, or OLLAMA_CLUSTER_WHERE)")
 	cmd.Flags().StringVar(&local, "local", "", "the llama.cpp server binary to run here (default OLLAMA_CLUSTER_LOCAL_LLAMA, else the one shipped with Ollama)")
 	cmd.Flags().StringVar(&install, "install", "", "write an executable script at this path that runs this command with its arguments")
 	return cmd
 }
 
 // installShim writes a script a program can take for the llama.cpp server.
-func installShim(path string) error {
+func installShim(path, where string) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -240,7 +240,7 @@ func installShim(path string) error {
 	if exe, err = filepath.EvalSymlinks(exe); err != nil {
 		return err
 	}
-	script := shimScript(exe)
+	script := shimScript(exe, where)
 	if strings.Contains(script, "llama-server") {
 		return fmt.Errorf("the path of this ollama (%s) names llama-server; callers waiting for such a process would wait forever", exe)
 	}
@@ -251,8 +251,13 @@ func installShim(path string) error {
 	return nil
 }
 
-func shimScript(exe string) string {
-	return "#!/bin/sh\nexec '" + strings.ReplaceAll(exe, "'", `'\''`) + "' cluster llama -- \"$@\"\n"
+func shimScript(exe, where string) string {
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+	flags := ""
+	if where != "" {
+		flags = "--where " + quote(where) + " "
+	}
+	return "#!/bin/sh\nexec " + quote(exe) + " cluster llama " + flags + "-- \"$@\"\n"
 }
 
 type shimOptions struct {
@@ -295,9 +300,9 @@ func runShim(ctx context.Context, o shimOptions) error {
 		return err
 	}
 	switch o.where {
-	case "", "auto", "worker", "here":
+	case "", "auto", "worker", "here", "both":
 	default:
-		return fmt.Errorf("--where %q: use auto, worker or here", o.where)
+		return fmt.Errorf("--where %q: use auto, worker, here or both", o.where)
 	}
 	runHere := func(why string) error {
 		fmt.Fprintln(o.stderr, "running here: "+why)
@@ -315,14 +320,28 @@ func runShim(ctx context.Context, o shimOptions) error {
 		}
 		total += uint64(fi.Size())
 	}
-	pl := choosePlace(p, shimChecks(ctx), shimRatio, total, o.where == "worker")
+	checks := shimChecks(ctx)
+	var hereBin string
+	if o.where == "both" {
+		bin, why := bothProblem(o, choosePlace(p, checks, shimRatio, total, true))
+		if why != "" {
+			fmt.Fprintln(o.stderr, "not running on both machines: "+why+"; choosing as with --where auto")
+			o.where = "auto"
+		}
+		hereBin = bin
+	}
+	pl := choosePlace(p, checks, shimRatio, total, o.where == "worker" || o.where == "both")
 	if pl.worker == nil {
 		if o.where == "worker" {
 			return errors.New("cannot run on the cluster worker: " + pl.reason)
 		}
 		return runHere(pl.reason)
 	}
-	fmt.Fprintln(o.stderr, pl.line())
+	if o.where == "both" {
+		fmt.Fprintln(o.stderr, bothLine(pl.worker.Worker.Label()))
+	} else {
+		fmt.Fprintln(o.stderr, pl.line())
+	}
 
 	// The address answers from the first moment, so a caller polling
 	// /health sees a server that is loading.
@@ -333,10 +352,35 @@ func runShim(ctx context.Context, o shimOptions) error {
 	sh := &shim{args: p, worker: pl.worker.Worker, stdout: o.stdout, stderr: o.stderr,
 		// a worker that keeps slot files also takes --alias
 		alias: pl.worker.Status.HasFeature(cluster.FeatureSlotSave)}
+	var both *bothState
+	if o.where == "both" {
+		// a worker whose calibration fails ends its run as one that did
+		// not load
+		sh.abort = make(chan error, 1)
+		if both, err = startBoth(ctx, sh, hereBin, p, o); err != nil {
+			fmt.Fprintf(o.stderr, "the server on this machine did not start (%v); going on with the worker alone\n", err)
+		} else {
+			sh.both = both
+			// nothing of the server here outlives the stand-in
+			defer both.here.stop()
+		}
+	}
 	srv := &http.Server{Handler: sh, ReadHeaderTimeout: 10 * time.Second}
 	go srv.Serve(ln)
 
 	err = sh.run(ctx)
+	if both != nil {
+		switch {
+		case err == nil, ctx.Err() != nil:
+		case errors.Is(err, errRunnerEnded):
+			// the server here goes on alone while it lives
+			err = both.afterWorker(ctx, err)
+		default:
+			// the worker did not load the model: the fallback below runs
+			// the server here on the caller's address instead
+			both.here.stop()
+		}
+	}
 	// The listener closes first, so the server here can take the address.
 	srv.Close()
 	switch {
@@ -374,8 +418,17 @@ type shim struct {
 	stdout io.Writer
 	stderr io.Writer
 	alias  bool // the worker accepts --alias
+	both   *bothState
 
 	proxy atomic.Pointer[httputil.ReverseProxy]
+	conn  atomic.Pointer[workerConn] // set with proxy
+	abort chan error                 // ends the runner as one that did not load; nil for none
+}
+
+// workerConn is how requests reach the runner.
+type workerConn struct {
+	base   string
+	client *http.Client
 }
 
 // runnerArgs are the arguments for the runner. llama-server names its model
@@ -399,6 +452,10 @@ func runnerArgs(p llamaArgs, alias bool) []string {
 const loadingBody = `{"error":{"message":"Loading model","type":"unavailable_error","code":503}}`
 
 func (s *shim) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if s.both != nil {
+		s.both.ServeHTTP(w, r)
+		return
+	}
 	if p := s.proxy.Load(); p != nil {
 		p.ServeHTTP(w, r)
 		return
@@ -467,6 +524,10 @@ func (s *shim) run(ctx context.Context) error {
 	tick := shimPoll
 	for {
 		select {
+		case e := <-s.abort:
+			stopRemote()
+			stopLog()
+			return fmt.Errorf("%w: %v", errLoadFailed, e)
 		case <-ctx.Done():
 			stopRemote()
 			stopLog()
@@ -511,7 +572,9 @@ func (s *shim) run(ctx context.Context) error {
 		}
 		if !ready && info.State == cluster.RunnerReady {
 			ready = true
-			tick = cluster.DefaultRunnerLease / 4
+			// renewals every quarter of the lease; tests poll faster
+			tick = min(cluster.DefaultRunnerLease/4, shimPoll*20)
+			s.conn.Store(&workerConn{base: remote.BaseURL(), client: &http.Client{Transport: transport}})
 			s.proxy.Store(s.newProxy(remote, transport))
 		}
 	}
