@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ollama/ollama/api"
@@ -114,6 +115,130 @@ func workerOfEndpoint(cfg *cluster.Config, ep string) (cluster.Worker, bool) {
 		}
 	}
 	return cluster.Worker{}, false
+}
+
+// workerAvoidTime is how long auto keeps a model off a worker whole after
+// its start there failed: the owner's worker is a machine in use, whose free
+// memory and link change, and each failed start costs a request.
+const workerAvoidTime = 10 * time.Minute
+
+var (
+	workerAvoidMu sync.Mutex
+	workerAvoid   = map[string]time.Time{}
+	// clusterNow is time.Now; tests replace it.
+	clusterNow = time.Now
+)
+
+func workerAvoidKey(model string, w cluster.Worker) string {
+	return model + "|" + w.Name
+}
+
+// avoidWorker keeps auto from placing the model whole on the worker for
+// workerAvoidTime.
+func avoidWorker(model string, w cluster.Worker) {
+	workerAvoidMu.Lock()
+	defer workerAvoidMu.Unlock()
+	workerAvoid[workerAvoidKey(model, w)] = clusterNow().Add(workerAvoidTime)
+}
+
+// workerAvoidedUntil reports whether auto keeps the model off the worker,
+// and until when.
+func workerAvoidedUntil(model string, w cluster.Worker) (time.Time, bool) {
+	workerAvoidMu.Lock()
+	defer workerAvoidMu.Unlock()
+	key := workerAvoidKey(model, w)
+	until, ok := workerAvoid[key]
+	if ok && !clusterNow().Before(until) {
+		delete(workerAvoid, key)
+		return time.Time{}, false
+	}
+	return until, ok
+}
+
+// autoWorkerOf returns the worker of a placement that auto made whole on one
+// worker: the model has no rule, the policy is the default and the request
+// asks for no particular placement. Only such a model falls back to this
+// machine when its start on the worker fails; a rule or a policy that sends
+// it there was chosen by the user, who sees the error instead.
+func autoWorkerOf(model string, gpus []ml.DeviceInfo, opts api.Options) (cluster.Worker, bool) {
+	if !workersOnly(gpus) || opts.ClusterSplit != nil || (opts.ClusterBoth != nil && *opts.ClusterBoth) || opts.NumGPU == 0 || opts.MainGPU != nil {
+		return cluster.Worker{}, false
+	}
+	endpoints := cluster.Endpoints(gpus)
+	if len(endpoints) != 1 {
+		return cluster.Worker{}, false
+	}
+	cfg, err := cluster.LoadConfig()
+	if err != nil || !(cfg.Policy == "" || cfg.Policy == cluster.PolicyAuto) {
+		return cluster.Worker{}, false
+	}
+	if rule, ok := cfg.Rule(model); ok && rule != cluster.PlaceAuto {
+		return cluster.Worker{}, false
+	}
+	return workerOfEndpoint(cfg, endpoints[0])
+}
+
+// autoFitsHere reports whether the model fits on this machine by the test
+// auto uses, counting what unloading idle models here would free.
+func autoFitsHere(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, predictedVRAM, reclaimable uint64) bool {
+	if predictedVRAM == 0 {
+		return true
+	}
+	local, _ := cluster.SplitDevices(gpus)
+	keepFree := uint64(0)
+	if cfg, err := cluster.LoadConfig(); err == nil {
+		keepFree = cfg.KeepFreeHere
+	}
+	available, _, _ := availableMemoryForLoad(systemInfo, bestLocalGroup(systemInfo, local))
+	capacity := available + reclaimable
+	capacity -= min(keepFree, capacity)
+	return predictedVRAM <= capacity*clusterLocalFitPercent/100
+}
+
+// fallBackFromWorker handles a failed start of a model that auto placed
+// whole on a worker: the worker is kept out of auto for that model for a
+// while, and when the model fits here the caller loads the same request
+// again, which auto then places on this machine. A model that does not fit
+// here fails with the worker's error, as before.
+func fallBackFromWorker(req *LlmRequest, systemInfo ml.SystemInfo, gpus, loadGpus []ml.DeviceInfo, predictedVRAM, reclaimable uint64, err error) bool {
+	if req.ctx.Err() != nil {
+		return false
+	}
+	w, ok := autoWorkerOf(req.model.ShortName, loadGpus, req.opts)
+	if !ok {
+		return false
+	}
+	avoidWorker(req.model.ShortName, w)
+	if !autoFitsHere(systemInfo, gpus, predictedVRAM, reclaimable) {
+		return false
+	}
+	slog.Info("the cluster worker could not start the model, loading it on this machine instead", "model", req.model.ShortName,
+		"worker", w.Label(), "error", err, "worker_skipped_for", workerAvoidTime)
+	return true
+}
+
+// workerReachable reports whether this machine reaches the worker now; tests
+// replace it.
+var workerReachable = func(w cluster.Worker) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), clusterProbeTimeout)
+	defer cancel()
+	return cluster.CheckWorker(ctx, w).Usable
+}
+
+// noteWorkerRunnerEnded handles a runner of a model auto placed whole on a
+// worker that does not answer: when it ended on its own while the worker
+// stays reachable (out of memory there, a crash), the worker is kept off for
+// the model, so the next request does not load it there to fail once more.
+// A worker that cannot be reached is left out of the placement by its check
+// anyway; a runner this Ollama unloaded is not asked. refMu must be held.
+func (runner *runnerRef) noteWorkerRunnerEnded(model string, err error) {
+	w := runner.autoWorker
+	if w == nil || !runner.llama.HasExited() || !workerReachable(*w) {
+		return
+	}
+	avoidWorker(model, *w)
+	slog.Info("the runner on the cluster worker ended on its own; the model loads on this machine while it fits here", "model", model,
+		"worker", w.Label(), "error", err, "worker_skipped_for", workerAvoidTime)
 }
 
 // selectClusterPlacement places a model when cluster worker devices are
@@ -252,10 +377,18 @@ func selectClusterPlacementFor(model, modelPath string, systemInfo ml.SystemInfo
 		// what the placement was before the speeds counted: here when it fits
 		// after unloading, else split with this machine filled first
 		same := (p == cluster.PlaceHere && fitsHere) || (p == cluster.PlaceAuto && !fitsHere)
+		avoided := false
+		if found && !same {
+			if until, ok := workerAvoidedUntil(model, w); ok {
+				avoided = true
+				slog.Info("not placing the model by the speeds of the machines", "model", model, "worker", w.Label(),
+					"reason", "its start on the worker failed; the worker is tried again from "+until.Format(time.TimeOnly))
+			}
+		}
 		// A model whole on the worker is fast only in a llama-server of the
 		// worker's own; through RPC a small model is slower there than here.
 		// Without that, or without knowing the worker, nothing changes.
-		if same || (found && workerRunsModels(w)) {
+		if !avoided && (same || (found && workerRunsModels(w))) {
 			if p == cluster.PlaceWorker && fitsHere && predictedVRAM <= workersFree*clusterLocalFitPercent/100 && !isCable(w) && !workerHasModel(w, modelPath) {
 				// The first load sends the file over the link: minutes over
 				// a local network, for a model that would answer here at once.

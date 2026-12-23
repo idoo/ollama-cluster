@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -12,6 +13,8 @@ import (
 	"github.com/ollama/ollama/api"
 	"github.com/ollama/ollama/cluster"
 	"github.com/ollama/ollama/format"
+	"github.com/ollama/ollama/fs/gguf"
+	"github.com/ollama/ollama/llm"
 	"github.com/ollama/ollama/ml"
 )
 
@@ -667,5 +670,214 @@ func TestWorkerOfEndpoint(t *testing.T) {
 	}
 	if _, ok := workerOfEndpoint(cfg, "10.0.0.9:50052"); ok {
 		t.Error("an unknown host was taken for the worker")
+	}
+}
+
+// A model auto placed whole on a faster worker whose start there fails is
+// loaded here by the same request when it fits here, and auto keeps it off
+// that worker for a while; a model that does not fit here, or one with the
+// rule worker, fails with the worker's error.
+func TestAutoWorkerStartFallsBack(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "cluster.json")
+	t.Setenv("OLLAMA_CLUSTER_CONFIG", cfgPath)
+	oldRatio, oldRuns, oldNow := workerSpeedRatio, workerRunsModels, clusterNow
+	workerSpeedRatio = func(string) (float64, bool) { return 3, true }
+	workerRunsModels = func(cluster.Worker) bool { return true }
+	now := time.Now()
+	clusterNow = func() time.Time { return now }
+	t.Cleanup(func() {
+		workerSpeedRatio, workerRunsModels, clusterNow = oldRatio, oldRuns, oldNow
+		workerAvoidMu.Lock()
+		workerAvoid = map[string]time.Time{}
+		workerAvoidMu.Unlock()
+	})
+	save := func(models map[string]string) {
+		t.Helper()
+		c := cluster.Config{Models: models, Workers: []cluster.Worker{{Name: "w", Addr: "10.100.48.2", LocalAddr: "10.100.48.1", Kind: cluster.RouteDirect}}}
+		if err := c.SaveFile(cfgPath); err != nil {
+			t.Fatal(err)
+		}
+	}
+	worker := ml.DeviceInfo{DeviceID: ml.DeviceID{ID: "10.100.48.2:50052/0", Library: cluster.RemoteLibrary}, Name: "RPC0[10.100.48.2:50052]", TotalMemory: 64 * format.GigaByte, FreeMemory: 60 * format.GigaByte}
+	localDev := func(free uint64) ml.DeviceInfo {
+		return ml.DeviceInfo{DeviceID: ml.DeviceID{ID: "0", Library: "CUDA"}, Name: "CUDA0", Integrated: true, TotalMemory: 120 * format.GigaByte, FreeMemory: free}
+	}
+	workerErr := errors.New("worker w: uploading model file: connection reset")
+
+	// run loads one request; failCreate makes the start on the worker fail
+	// when the server is made, else the worker's Load fails. It returns the
+	// placements tried (true: worker only) and the outcome of the request.
+	run := func(t *testing.T, freeHere uint64, failCreate bool) ([]bool, *runnerRef, error) {
+		t.Helper()
+		workerAvoidMu.Lock()
+		workerAvoid = map[string]time.Time{}
+		workerAvoidMu.Unlock()
+		ctx, done := context.WithTimeout(t.Context(), 2*time.Second)
+		defer done()
+		s := InitScheduler(ctx)
+		scenario := newScenarioRequest(t, ctx, "m", 10, nil, map[ml.DeviceID]uint64{})
+		scenario.req.model.ShortName = "m"
+		var tried []bool
+		s.newServerFn = func(_ ml.SystemInfo, gpus []ml.DeviceInfo, model string, _ *gguf.Model, _ []string, _ []string, _ api.Options, _ int, _ llm.LlamaServerConfig) (llm.LlamaServer, error) {
+			onWorker := workersOnly(gpus)
+			tried = append(tried, onWorker)
+			if onWorker {
+				if failCreate {
+					return nil, workerErr
+				}
+				return &mockLlm{modelPath: model, loadErr: workerErr}, nil
+			}
+			scenario.srv.modelPath = model
+			return scenario.srv, nil
+		}
+		sys := ml.SystemInfo{TotalMemory: 128 * format.GigaByte, FreeMemory: freeHere}
+		s.load(scenario.req, sys, []ml.DeviceInfo{localDev(freeHere), worker}, false)
+		select {
+		case r := <-scenario.req.successCh:
+			return tried, r, nil
+		case err := <-scenario.req.errCh:
+			return tried, nil, err
+		case <-ctx.Done():
+			t.Fatal("no answer to the request")
+		}
+		return nil, nil, nil
+	}
+	avoided := func() bool {
+		_, ok := workerAvoidedUntil("m", cluster.Worker{Name: "w"})
+		return ok
+	}
+
+	save(nil)
+	for _, failCreate := range []bool{true, false} {
+		tried, r, err := run(t, 40*format.GigaByte, failCreate)
+		if err != nil || r == nil || !slices.Equal(tried, []bool{true, false}) {
+			t.Fatalf("fits here (fail at create %v): tried %v, err %v", failCreate, tried, err)
+		}
+		if !avoided() {
+			t.Fatal("the worker is not kept off after its start failed")
+		}
+	}
+
+	// while kept off, auto places the model here; after the time, by speed again
+	sys := ml.SystemInfo{TotalMemory: 128 * format.GigaByte, FreeMemory: 40 * format.GigaByte}
+	local := []ml.DeviceInfo{localDev(40 * format.GigaByte)}
+	if gpus, _ := selectClusterPlacement("m", sys, local, []ml.DeviceInfo{worker}, 20*format.GigaByte, 0, api.DefaultOptions()); workersOnly(gpus) {
+		t.Fatalf("kept-off worker chosen again: %v", gpus)
+	}
+	now = now.Add(workerAvoidTime)
+	if gpus, _ := selectClusterPlacement("m", sys, local, []ml.DeviceInfo{worker}, 20*format.GigaByte, 0, api.DefaultOptions()); !workersOnly(gpus) {
+		t.Fatalf("worker not chosen again after %v: %v", workerAvoidTime, gpus)
+	}
+
+	// no room here: the request fails with the worker's error
+	tried, _, err := run(t, 0, true)
+	if !errors.Is(err, workerErr) && (err == nil || !strings.Contains(err.Error(), workerErr.Error())) {
+		t.Fatalf("no room here: tried %v, err %v", tried, err)
+	}
+	if !slices.Equal(tried, []bool{true}) {
+		t.Fatalf("no room here: tried %v", tried)
+	}
+
+	// the rule worker: the user's choice, the error is shown
+	save(map[string]string{"m": cluster.PlaceWorker})
+	tried, _, err = run(t, 40*format.GigaByte, false)
+	if err == nil || !slices.Equal(tried, []bool{true}) || avoided() {
+		t.Fatalf("rule worker: tried %v, err %v, kept off %v", tried, err, avoided())
+	}
+}
+
+// exitedLlm is a native runner on the worker that has ended.
+type exitedLlm struct{ *mockLlm }
+
+func (exitedLlm) HasExited() bool     { return true }
+func (exitedLlm) ClusterNative() bool { return true }
+
+// A runner of a model auto placed whole on the worker that ends on its own
+// while the worker is reachable keeps the worker off for the model: the next
+// placement is here. One that this Ollama unloaded (expiry) does not.
+func TestAutoWorkerRunnerEndedKeepsWorkerOff(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "cluster.json")
+	t.Setenv("OLLAMA_CLUSTER_CONFIG", cfgPath)
+	c := cluster.Config{Workers: []cluster.Worker{{Name: "w", Addr: "10.100.48.2", LocalAddr: "10.100.48.1", Kind: cluster.RouteDirect}}}
+	if err := c.SaveFile(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	oldRatio, oldRuns, oldReach := workerSpeedRatio, workerRunsModels, workerReachable
+	workerSpeedRatio = func(string) (float64, bool) { return 3, true }
+	workerRunsModels = func(cluster.Worker) bool { return true }
+	reachable := true
+	workerReachable = func(cluster.Worker) bool { return reachable }
+	reset := func() {
+		workerAvoidMu.Lock()
+		workerAvoid = map[string]time.Time{}
+		workerAvoidMu.Unlock()
+	}
+	t.Cleanup(func() {
+		workerSpeedRatio, workerRunsModels, workerReachable = oldRatio, oldRuns, oldReach
+		reset()
+	})
+
+	worker := ml.DeviceInfo{DeviceID: ml.DeviceID{ID: "10.100.48.2:50052/0", Library: cluster.RemoteLibrary}, Name: "RPC0[10.100.48.2:50052]", TotalMemory: 64 * format.GigaByte, FreeMemory: 60 * format.GigaByte}
+	local := []ml.DeviceInfo{{DeviceID: ml.DeviceID{ID: "0", Library: "CUDA"}, Name: "CUDA0", Integrated: true, TotalMemory: 120 * format.GigaByte, FreeMemory: 40 * format.GigaByte}}
+	sys := ml.SystemInfo{TotalMemory: 128 * format.GigaByte, FreeMemory: 40 * format.GigaByte}
+	onWorker := func() bool {
+		gpus, _ := selectClusterPlacement("m", sys, local, []ml.DeviceInfo{worker}, 20*format.GigaByte, 0, api.DefaultOptions())
+		return workersOnly(gpus)
+	}
+	if !onWorker() {
+		t.Fatal("the faster worker is not chosen to begin with")
+	}
+
+	// load records the worker of a native runner auto placed there
+	ctx, done := context.WithTimeout(t.Context(), 2*time.Second)
+	defer done()
+	s := InitScheduler(ctx)
+	scenario := newScenarioRequest(t, ctx, "m", 10, nil, map[ml.DeviceID]uint64{})
+	scenario.req.model.ShortName = "m"
+	s.newServerFn = func(_ ml.SystemInfo, gpus []ml.DeviceInfo, model string, _ *gguf.Model, _ []string, _ []string, _ api.Options, _ int, _ llm.LlamaServerConfig) (llm.LlamaServer, error) {
+		if !workersOnly(gpus) {
+			t.Errorf("loaded here: %v", gpus)
+		}
+		scenario.srv.modelPath = model
+		return nativeLlm{scenario.srv}, nil
+	}
+	s.load(scenario.req, sys, append(slices.Clone(local), worker), false)
+	var r *runnerRef
+	select {
+	case r = <-scenario.req.successCh:
+	case err := <-scenario.req.errCh:
+		t.Fatal(err)
+	}
+	if r.autoWorker == nil || r.autoWorker.Name != "w" {
+		t.Fatalf("auto worker not recorded: %+v", r.autoWorker)
+	}
+
+	// the runner ends on its own, the worker answers: here next time
+	ended := &mockLlm{pingResp: errors.New("llama-server on cluster worker w: exited: out of memory")}
+	r.llama = exitedLlm{ended}
+	req := &LlmRequest{model: r.model.Load(), opts: *r.Options}
+	if reason := r.reloadReason(t.Context(), req); reason == "" {
+		t.Fatal("an ended runner is reused")
+	}
+	if onWorker() {
+		t.Fatal("the worker of a runner that ended on its own is chosen again")
+	}
+
+	// the worker is not reachable: its check keeps it out, no block here
+	reset()
+	reachable = false
+	if r.reloadReason(t.Context(), req); !onWorker() {
+		t.Fatal("an unreachable worker was blocked")
+	}
+	reachable = true
+
+	// unloaded by expiry: the worker stays the choice
+	reset()
+	r.refMu.Lock()
+	r.unload()
+	r.refMu.Unlock()
+	r.reloadReason(t.Context(), req)
+	if !onWorker() {
+		t.Fatal("an unloaded runner kept the worker off")
 	}
 }

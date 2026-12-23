@@ -455,24 +455,72 @@ func printBench(w io.Writer, ppTokens, tgTokens, repeat int, runs []benchRun) {
 }
 
 // hardwareLabel names the machines for the result, e.g.
-// "2 x NVIDIA GB10 (gx10-8c60 + gx10-bf3f)".
+// "2 x NVIDIA GB10 (this machine + gx10-bf3f)" or
+// "Apple M1 Max (this machine) + Apple M5 Max (work)".
 func hardwareLabel(ctx context.Context, m *mainOllama) string {
-	name := localFacts(ctx).GPU
-	if name == "" {
-		name = "this machine"
-	}
-	n := 1
-	var workers []string
+	var workers [][2]string
 	for _, c := range m.status.Workers {
 		if c.Usable {
-			n++
-			workers = append(workers, c.Worker.Label())
+			workers = append(workers, [2]string{c.Worker.Label(), workerGPU(c.Status)})
 		}
 	}
-	if n == 1 {
-		return name
+	return machinesLabel(localFacts(ctx).GPU, workers)
+}
+
+// workerGPU is the device name a worker reports ("Apple M5 Max" for MTL0 on
+// a Mac), "" when it reports none.
+func workerGPU(st *cluster.WorkerStatus) string {
+	if st == nil {
+		return ""
 	}
-	return fmt.Sprintf("%d x %s (this machine + %s)", n, name, strings.Join(workers, ", "))
+	for _, d := range st.Devices {
+		if d.Name != "CPU" && d.Description != "" {
+			return d.Description
+		}
+	}
+	return ""
+}
+
+// machinesLabel names this machine (its GPU here) and the workers (label,
+// GPU). The "N x" form is only for machines known to be the same.
+func machinesLabel(here string, workers [][2]string) string {
+	if len(workers) == 0 {
+		if here == "" {
+			return "this machine"
+		}
+		return here
+	}
+	same := here != ""
+	labels := make([]string, len(workers))
+	for i, w := range workers {
+		labels[i] = w[0]
+		same = same && w[1] == here
+	}
+	if same {
+		return fmt.Sprintf("%d x %s (this machine + %s)", len(workers)+1, here, strings.Join(labels, ", "))
+	}
+	known := here != ""
+	for _, w := range workers {
+		known = known && w[1] != ""
+	}
+	if known {
+		parts := []string{here + " (this machine)"}
+		for _, w := range workers {
+			parts = append(parts, fmt.Sprintf("%s (%s)", w[1], w[0]))
+		}
+		return strings.Join(parts, " + ")
+	}
+	unknown := func(s string) string {
+		if s == "" {
+			return "unknown"
+		}
+		return s
+	}
+	parts := []string{"this machine: " + unknown(here)}
+	for _, w := range workers {
+		parts = append(parts, w[0]+": "+unknown(w[1]))
+	}
+	return strings.Join(parts, ", ")
 }
 
 func firstLine(s string) string {

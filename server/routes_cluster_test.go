@@ -212,3 +212,28 @@ func TestRunnerDevicesKeepsBusyWorker(t *testing.T) {
 		t.Fatalf("runnerDevices without recorded devices = %+v", got)
 	}
 }
+
+func TestClusterStatusDevicesFree(t *testing.T) {
+	gib := uint64(1 << 30)
+	gpus := []ml.DeviceInfo{
+		// the Metal device of a Mac reports its nominal size as free
+		{DeviceID: ml.DeviceID{ID: "0", Library: "Metal"}, Name: "MTL0", Integrated: true, TotalMemory: 55 * gib, FreeMemory: 55 * gib},
+		{DeviceID: ml.DeviceID{ID: "1", Library: "CUDA"}, Name: "CUDA0", TotalMemory: 24 * gib, FreeMemory: 20 * gib},
+		{DeviceID: ml.DeviceID{ID: "10.100.48.2:50052/0", Library: cluster.RemoteLibrary}, Name: "RPC0[10.100.48.2:50052]", Integrated: true, TotalMemory: 100 * gib, FreeMemory: 90 * gib},
+	}
+	got := clusterDevices(gpus, ml.SystemInfo{FreeMemory: 6 * gib})
+	if got[0].FreeMemory != 6*gib {
+		t.Errorf("shared-memory GPU here: free %d GiB, want the 6 GiB the system has", got[0].FreeMemory/gib)
+	}
+	if got[1].FreeMemory != 20*gib || got[2].FreeMemory != 90*gib || !got[2].Remote {
+		t.Errorf("discrete or worker devices changed: %+v", got)
+	}
+	// no system reading: the device value stays
+	if got := clusterDevices(gpus[:1], ml.SystemInfo{}); got[0].FreeMemory != 55*gib {
+		t.Errorf("without a system reading: %d GiB", got[0].FreeMemory/gib)
+	}
+	// more free system memory than the device: the device value stays
+	if got := clusterDevices(gpus[:1], ml.SystemInfo{FreeMemory: 60 * gib}); got[0].FreeMemory != 55*gib {
+		t.Errorf("system above the device: %d GiB", got[0].FreeMemory/gib)
+	}
+}

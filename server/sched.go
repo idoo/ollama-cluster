@@ -568,6 +568,8 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	var f *gguf.Model
 	loadGpus := gpus
 	var launchOpts api.Options
+	// kept for falling back from a worker whose start failed
+	var predicted, reclaimable uint64
 
 	if llama == nil {
 		var err error
@@ -590,8 +592,9 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			}
 
 			predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
-			predicted := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
-			loadGpus, launchOpts = selectModelPlacement(req.model.ShortName, req.model.ModelPath, systemInfo, gpus, predicted, s.reclaimableLocked(gpus), req.opts)
+			predicted = llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
+			reclaimable = s.reclaimableLocked(gpus)
+			loadGpus, launchOpts = selectModelPlacement(req.model.ShortName, req.model.ModelPath, systemInfo, gpus, predicted, reclaimable, req.opts)
 			if err := clusterFitError(req.model.ShortName, systemInfo, gpus, loadGpus, predicted, len(s.loaded), launchOpts); err != nil {
 				req.errCh <- err
 				s.loadedMu.Unlock()
@@ -651,6 +654,10 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		} else {
 			llama, err = mlxrunner.NewClient(req.model.ShortName, req.opts.NumCtx, req.numCtxAuto)
 		}
+		if err != nil && fallBackFromWorker(req, systemInfo, gpus, loadGpus, predicted, reclaimable, err) {
+			s.loadedMu.Unlock()
+			return s.load(req, systemInfo, gpus, requireFull)
+		}
 		if err != nil {
 			slog.Info("failed to create server", "model", req.model.ShortName, "error", err)
 			req.errCh <- err
@@ -705,7 +712,9 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		slog.Info("Load failed", "model", req.model.ModelPath, "error", err)
 		s.activeLoading.Close()
 		s.activeLoading = nil
-
+		if fallBackFromWorker(req, systemInfo, gpus, loadGpus, predicted, reclaimable, err) {
+			return s.load(req, systemInfo, gpus, requireFull)
+		}
 		s.loadedMu.Lock()
 		loadedCount := len(s.loaded)
 		s.loadedMu.Unlock()
@@ -785,6 +794,9 @@ iGPUScan:
 	}
 	runner.model.Store(req.model)
 	runner.numParallel = numParallel
+	if w, ok := autoWorkerOf(req.model.ShortName, loadGpus, req.opts); ok && clusterNative(llama) {
+		runner.autoWorker = &w
+	}
 	runner.refMu.Lock() // hold lock until running or aborted
 
 	s.loadedMu.Lock()
@@ -1436,6 +1448,10 @@ type runnerRef struct {
 	fellBack   bool
 	stopWatch  context.CancelFunc
 	workerBack atomic.Bool
+	// autoWorker is the worker auto placed the model on whole, running it in
+	// a llama-server of its own; nil for any other placement. A runner there
+	// that ends on its own keeps the worker off for the model for a while.
+	autoWorker *cluster.Worker
 
 	*api.Options
 }
@@ -1528,6 +1544,7 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 		return "runner options changed"
 	}
 	if err := runner.llama.Ping(ctx); err != nil {
+		runner.noteWorkerRunnerEnded(loaded.ShortName, err)
 		return "runner did not respond: " + err.Error()
 	}
 

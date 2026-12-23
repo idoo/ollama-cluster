@@ -106,18 +106,11 @@ func (s *Server) ClusterStatusHandler(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 	gpus := s.sched.getGpuFn(ctx, runners)
-	for _, g := range gpus {
-		resp.Devices = append(resp.Devices, cluster.DeviceStatus{
-			ID:          g.ID,
-			Library:     g.Library,
-			Name:        g.Name,
-			Description: g.Description,
-			TotalMemory: g.TotalMemory,
-			FreeMemory:  g.FreeMemory,
-			Integrated:  g.Integrated,
-			Remote:      cluster.IsRemote(g),
-		})
+	var systemInfo ml.SystemInfo
+	if s.sched.getSystemInfoFn != nil {
+		systemInfo = s.sched.getSystemInfoFn()
 	}
+	resp.Devices = append(resp.Devices, clusterDevices(gpus, systemInfo)...)
 
 	for _, r := range refs {
 		r.refMu.Lock()
@@ -153,6 +146,32 @@ func (s *Server) ClusterStatusHandler(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, resp)
+}
+
+// clusterDevices reports the devices as the scheduler counts them: the free
+// memory of a shared-memory GPU on this machine is at most the free memory
+// of the system, as availableMemoryForLoad takes it (other programs use the
+// same memory). A worker clamps its own devices the same way.
+func clusterDevices(gpus []ml.DeviceInfo, systemInfo ml.SystemInfo) []cluster.DeviceStatus {
+	devices := make([]cluster.DeviceStatus, 0, len(gpus))
+	for _, g := range gpus {
+		remote := cluster.IsRemote(g)
+		free := g.FreeMemory
+		if !remote && g.Integrated && systemInfo.FreeMemory > 0 {
+			free = min(free, systemInfo.FreeMemory)
+		}
+		devices = append(devices, cluster.DeviceStatus{
+			ID:          g.ID,
+			Library:     g.Library,
+			Name:        g.Name,
+			Description: g.Description,
+			TotalMemory: g.TotalMemory,
+			FreeMemory:  free,
+			Integrated:  g.Integrated,
+			Remote:      remote,
+		})
+	}
+	return devices
 }
 
 // runnerDevices returns the memory of a runner per device. It uses the

@@ -129,3 +129,30 @@ func TestBenchWorkerName(t *testing.T) {
 		t.Fatalf("two usable workers: %q", got)
 	}
 }
+
+func TestMachinesLabel(t *testing.T) {
+	cases := []struct {
+		here    string
+		workers [][2]string
+		want    string
+	}{
+		{"Apple M1 Max", nil, "Apple M1 Max"},
+		{"", nil, "this machine"},
+		{"NVIDIA GB10", [][2]string{{"gx10-bf3f", "NVIDIA GB10"}}, "2 x NVIDIA GB10 (this machine + gx10-bf3f)"},
+		{"Apple M1 Max", [][2]string{{"work", "Apple M5 Max"}}, "Apple M1 Max (this machine) + Apple M5 Max (work)"},
+		{"Apple M1 Max", [][2]string{{"work", ""}}, "this machine: Apple M1 Max, work: unknown"},
+		{"", [][2]string{{"work", "Apple M5 Max"}}, "this machine: unknown, work: Apple M5 Max"},
+	}
+	for _, c := range cases {
+		if got := machinesLabel(c.here, c.workers); got != c.want {
+			t.Errorf("machinesLabel(%q, %v) = %q, want %q", c.here, c.workers, got, c.want)
+		}
+	}
+	st := &cluster.WorkerStatus{Devices: []cluster.RemoteDevice{{Name: "CPU", Description: "CPU, 8 threads"}, {Name: "MTL0", Description: "Apple M5 Max"}}}
+	if got := workerGPU(st); got != "Apple M5 Max" {
+		t.Fatalf("workerGPU = %q", got)
+	}
+	if workerGPU(nil) != "" {
+		t.Fatal("workerGPU without a status")
+	}
+}
