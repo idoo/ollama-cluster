@@ -438,6 +438,8 @@ The worker's llama-server is the llama.cpp build of this package, not the caller
 
 Measured with a worker on an M5 Max and the caller on an M1 Max (Thunderbolt): llama3.1:8b started through the stand-in was ready in 3 s (the file was already on the worker) and generated at 92.8 tok/s for one request and 264 tok/s for four at once, where the same model on the M1 Max gave 30; after SIGTERM the worker's memory was free at once, after SIGKILL within 28 s.
 
+A real run of such a tool, the same one twice: an evaluation of a 1.2B model with one adapter (140 answers of up to 600 tokens, 4 at once), once with its server on the M1 Max and once, a day later, through the stand-in on the M5 Max while the M1 Max was busy with other work. By the tool's own journal, the answers without the adapter took 261 s in all on the M1 Max and 109 s through the stand-in (97 against 233 tok/s per stream), those with the adapter 607 s and 165 s (55 against 205 tok/s), for the same number of tokens within 1 %. One answer of 140 came out differently, which is the difference between two llama.cpp builds named above.
+
 ### The same model on both machines
 
 The rule `both` (`ollama cluster policy model <name> both`, or `"cluster_both": true` in the options of a request) loads the whole model twice: on this machine and, as a runner of its own, on the worker. Each side has the slots of `OLLAMA_NUM_PARALLEL`, so twice as many requests run at once.
