@@ -653,6 +653,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 					Shift:       req.Shift == nil || *req.Shift,
 					Logprobs:    req.Logprobs,
 					TopLogprobs: req.TopLogprobs,
+					Buffered:    req.Stream != nil && !*req.Stream,
 				}, genTruncate)
 				if err != nil {
 					slog.Error("chat template prompt error", "error", err)
@@ -771,6 +772,7 @@ func (s *Server) GenerateHandler(c *gin.Context) {
 			LeadingBOS:      leadingBOS,
 			ThinkingClose:   thinkingClose,
 			FormatFrames:    formatFrames,
+			Buffered:        req.Stream != nil && !*req.Stream,
 		}, func(cr llm.CompletionResponse) {
 			res := api.GenerateResponse{
 				Model:     req.Model,
@@ -3393,6 +3395,7 @@ func (s *Server) ChatHandler(c *gin.Context) {
 			LeadingBOS:      leadingBOSForModel(m),
 			ThinkingClose:   thinkingClose,
 			FormatFrames:    formatFrames,
+			Buffered:        req.Stream != nil && !*req.Stream,
 		}, func(r llm.CompletionResponse) {
 			res := api.ChatResponse{
 				Model:     req.Model,
@@ -3517,6 +3520,7 @@ func (s *Server) handleNativeChat(c *gin.Context, req api.ChatRequest, m *Model,
 		Shift:       req.Shift == nil || *req.Shift,
 		Logprobs:    req.Logprobs,
 		TopLogprobs: req.TopLogprobs,
+		Buffered:    req.Stream != nil && !*req.Stream,
 	}, truncate)
 	if err != nil {
 		slog.Error("chat template prompt error", "error", err)

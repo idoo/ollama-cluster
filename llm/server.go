@@ -239,6 +239,11 @@ type CompletionRequest struct {
 
 	// TopLogprobs specifies the number of most likely alternative tokens to return (0-20)
 	TopLogprobs int
+
+	// Buffered means the client reads the answer only when it is complete
+	// (stream false): a runner may then hold the responses back and decide
+	// late which of several runs answers.
+	Buffered bool
 }
 
 type ChatRequest struct {
@@ -251,6 +256,9 @@ type ChatRequest struct {
 
 	Logprobs    bool
 	TopLogprobs int
+
+	// Buffered: see CompletionRequest.Buffered.
+	Buffered bool
 }
 
 type ChatResponse struct {

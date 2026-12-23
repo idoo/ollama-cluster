@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -35,6 +36,7 @@ type fakeSide struct {
 	tps         int
 	calibration atomic.Int32
 	onCalibrate func() // runs while a calibration is in progress
+	promptTps   int    // the prompt speed a calibration reports; 0 none
 	startedMu   sync.Mutex
 	started     []string // prompts of the requests in the order they started
 }
@@ -44,7 +46,7 @@ func (f *fakeSide) Load(context.Context, ml.SystemInfo, []ml.DeviceInfo, bool) (
 }
 
 func (f *fakeSide) Completion(ctx context.Context, req CompletionRequest, fn func(CompletionResponse)) error {
-	if req.Prompt == bothCalibrationPrompt {
+	if strings.HasSuffix(req.Prompt, bothCalibrationPrompt) {
 		f.calibration.Add(1)
 		if f.onCalibrate != nil {
 			f.onCalibrate()
@@ -53,8 +55,13 @@ func (f *fakeSide) Completion(ctx context.Context, req CompletionRequest, fn fun
 		if tps == 0 {
 			return errors.New("calibration failed")
 		}
-		// as many tokens as a calibration asks for at the given rate
-		fn(CompletionResponse{Done: true, EvalCount: tps * bothCalibrationTokens, EvalDuration: bothCalibrationTokens * time.Second})
+		// as many tokens as a calibration asks for at the given rate, after
+		// its prompt at promptTps
+		r := CompletionResponse{Done: true, EvalCount: tps * bothCalibrationTokens, EvalDuration: bothCalibrationTokens * time.Second}
+		if f.promptTps > 0 {
+			r.PromptEvalCount, r.PromptEvalDuration = f.promptTps*3, 3*time.Second
+		}
+		fn(r)
 		return nil
 	}
 	f.calls.Add(1)
@@ -69,7 +76,11 @@ func (f *fakeSide) Completion(ctx context.Context, req CompletionRequest, fn fun
 		return errors.New("unexpected server status: 503")
 	}
 	if f.gate != nil {
-		<-f.gate
+		select {
+		case <-f.gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	fn(CompletionResponse{Done: true, EvalCount: f.tps * bothCalibrationTokens, EvalDuration: bothCalibrationTokens * time.Second})
 	return nil
@@ -79,6 +90,7 @@ func (f *fakeSide) MemorySize() (total, vram uint64) { return f.vram, f.vram }
 
 func (f *fakeSide) HasExited() bool              { return f.exited.Load() }
 func (f *fakeSide) Close() error                 { f.closed.Store(true); return nil }
+func (f *fakeSide) ContextLength() int           { return 0 }
 func (f *fakeSide) VRAMByGPU(ml.DeviceID) uint64 { return f.vram }
 
 func bothDevices() (local, remote []ml.DeviceInfo) {
@@ -138,6 +150,8 @@ func newQueueBench(t *testing.T, n int, here, worker sideSpeeds, workerUp bool) 
 	}
 	q.b = newTestBoth(t, q.local, q.remote, nil)
 	q.b.parallel = n
+	// these tests pin the hand-out rule; second runs have their own tests
+	q.b.hedge = false
 	for i, s := range [2]sideSpeeds{here, worker} {
 		q.b.speedAlone[i], q.b.speedLoaded[i] = s.alone, s.loaded
 		q.b.hasAlone[i], q.b.hasLoaded[i] = s.alone > 0, s.loaded > 0
@@ -193,6 +207,216 @@ func (q *queueBench) submit(ctx context.Context, count int) <-chan error {
 		q.settle("submitting", func(w, h, r int) bool { return w+h+r == w0+h0+r0+1 })
 	}
 	return errs
+}
+
+// submitPrompt sends one request with the given prompt and waits until it is
+// queued or assigned.
+func (q *queueBench) submitPrompt(ctx context.Context, prompt string) {
+	q.t.Helper()
+	w0, h0, r0 := q.state()
+	q.wg.Add(1)
+	go func() {
+		defer q.wg.Done()
+		_ = q.b.Completion(ctx, CompletionRequest{Prompt: prompt}, func(CompletionResponse) {})
+	}()
+	q.settle("submitting", func(w, h, r int) bool { return w+h+r == w0+h0+r0+1 })
+}
+
+// withPromptSpeeds gives the sides of the real 8B measurement their prompt
+// speeds: this Mac 480 tok/s, the worker 1100.
+func withPromptSpeeds(b *bothRunner) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.promptSpeed = [2]float64{480, 1100}
+	b.hasPromptSpeed = [2]bool{true, true}
+}
+
+// longPrompt is 80 000 bytes, 20 000 tokens at 4 bytes per token: 41.7 s
+// to process here, 18.2 s on the worker.
+var longPrompt = strings.Repeat("the conversation so far ", 80000/24)
+
+// The second turn of a conversation that ran here, with a long prompt: here
+// only its new part needs processing (~0 s) and the answer of 256 tokens
+// takes 256/37 = 6.9 s; on the worker, free and faster, the whole prompt
+// takes 18.2 s before 256/92 = 2.8 s of answer. It stays here.
+func TestBothSecondTurnStaysWhereCached(t *testing.T) {
+	q := newQueueBench(t, 16, thisMac, workerMac, true)
+	withPromptSpeeds(q.b)
+	q.b.mu.Lock()
+	q.b.prompts[bothLocal] = []string{longPrompt}
+	q.b.mu.Unlock()
+	q.submitPrompt(t.Context(), longPrompt+"and the next question")
+	if w, h, r := q.state(); w != 0 || h != 1 || r != 0 {
+		t.Errorf("waiting %d, here %d, worker %d; want the second turn here", w, h, r)
+	}
+}
+
+// A short second turn goes to the faster side: here 6.9 s against
+// 12 bytes / 4 / 1100 + 2.8 s on the worker.
+func TestBothShortSecondTurnGoesFaster(t *testing.T) {
+	q := newQueueBench(t, 16, thisMac, workerMac, true)
+	withPromptSpeeds(q.b)
+	q.b.mu.Lock()
+	q.b.prompts[bothLocal] = []string{"hi"}
+	q.b.mu.Unlock()
+	q.submitPrompt(t.Context(), "hi, and then")
+	if w, h, r := q.state(); w != 0 || h != 0 || r != 1 {
+		t.Errorf("waiting %d, here %d, worker %d; want the worker", w, h, r)
+	}
+}
+
+// tailWith runs the rule on a full worker with this Mac running one stream
+// and waiting short requests whose tail has the given prompt; it reports
+// whether the tail went here.
+func tailWith(t *testing.T, waiting int, tailPrompt string) bool {
+	t.Helper()
+	b := newTestBoth(t, &fakeSide{}, &fakeSide{}, nil)
+	b.parallel = 16
+	for i, s := range [2]sideSpeeds{thisMac, workerMac} {
+		b.speedAlone[i], b.speedLoaded[i] = s.alone, s.loaded
+		b.hasAlone[i], b.hasLoaded[i] = true, true
+	}
+	withPromptSpeeds(b)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.inflight = [2]int{1, 16}
+	var tail *bothWaiter
+	for i := range waiting {
+		w := &bothWaiter{ch: make(chan bothAssignment, 1), pin: -1, prompt: "short " + strconv.Itoa(i)}
+		if i == waiting-1 {
+			w.prompt, tail = tailPrompt, w
+		}
+		b.queue = append(b.queue, w)
+	}
+	b.schedule()
+	select {
+	case a := <-tail.ch:
+		return a.side == bothLocal
+	default:
+		return false
+	}
+}
+
+// A long uncached tail goes here only when that still finishes sooner.
+// Here: 41.7 s of prompt + 256/12 = 21.3 s of answer = 63 s. Waiting for the
+// worker with p ahead: (p/16 + 0.5) × 256/35 + 18.2 s + 7.3 s. With p = 23
+// (where a short tail goes here) that is 39.7 s: it waits. With p = 199 it
+// is 120 s: it goes here.
+func TestBothLongTailOnlyWhenSooner(t *testing.T) {
+	if !tailWith(t, 24, "short tail") {
+		t.Error("p = 23, short prompt: the tail did not go here")
+	}
+	if tailWith(t, 24, longPrompt) {
+		t.Error("p = 23, long prompt: the tail went here, 63 s against 39.7 s")
+	}
+	if !tailWith(t, 200, longPrompt) {
+		t.Error("p = 199, long prompt: the tail stayed, 63 s against 120 s")
+	}
+}
+
+// A worker side that goes down takes its cached prompts with it.
+func TestBothRestartedSideHasNoCachedPrompts(t *testing.T) {
+	b := newTestBoth(t, &fakeSide{}, &fakeSide{}, nil)
+	b.mu.Lock()
+	b.prompts[bothRemote] = []string{longPrompt}
+	b.hasPromptSpeed[bothRemote] = true
+	b.mu.Unlock()
+	b.remoteDown(nil, errors.New("test"))
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.prompts[bothRemote]) != 0 || b.cachedBytes(bothRemote, longPrompt) != 0 {
+		t.Errorf("cached prompts kept: %d", len(b.prompts[bothRemote]))
+	}
+}
+
+// Finished requests teach the prompt speed (not from fewer than 64
+// processed tokens), the bytes per token and the length of answers; a side
+// remembers the prompts of its last N winning runs.
+func TestBothPromptLearning(t *testing.T) {
+	b := newTestBoth(t, &fakeSide{}, &fakeSide{}, nil)
+	b.parallel = 2
+	start := func(prompt string) bothAssignment {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		w := &bothWaiter{ch: make(chan bothAssignment, 1), pin: -1, prompt: prompt}
+		b.assign(w, bothLocal)
+		return <-w.ch
+	}
+	prompt := strings.Repeat("ab", 300) // 600 bytes
+	b.finish(start(prompt), bothMetrics{evalCount: 40, evalDuration: time.Second, promptCount: 63, promptDuration: time.Second})
+	if b.hasPromptSpeed[bothLocal] {
+		t.Error("63 processed tokens gave a prompt speed")
+	}
+	// 150 tokens in all as llama-server reports them, 50 of them cached: 100
+	// processed in 0.5 s
+	cached := 50
+	b.finish(start(prompt+"x"), bothMetrics{evalCount: 60, evalDuration: time.Second, promptCount: 150, promptCached: &cached, promptDuration: time.Second / 2})
+	if !b.hasPromptSpeed[bothLocal] || b.promptSpeed[bothLocal] != 200 {
+		t.Errorf("prompt speed %v, want 200", b.promptSpeed[bothLocal])
+	}
+	// 601 bytes in 150 tokens, the cached ones counted once
+	if want := 601.0 / 150; math.Abs(b.bytesPerToken[bothLocal]-want) > 1e-9 {
+		t.Errorf("bytes per token %v, want %v", b.bytesPerToken[bothLocal], want)
+	}
+	if want := 0.7*40 + 0.3*60; math.Abs(b.outAvg-want) > 1e-9 {
+		t.Errorf("average answer %v, want %v", b.outAvg, want)
+	}
+	b.mu.Lock()
+	for _, p := range []string{"first", "second", "third"} {
+		b.rememberPrompt(bothLocal, p)
+	}
+	got := b.prompts[bothLocal]
+	b.mu.Unlock()
+	if len(got) != 2 || got[1] != "third" {
+		t.Errorf("cached prompts %q, want the last 2", got)
+	}
+}
+
+// A cache hit measures the prompt speed by the processed tokens only: 4000
+// in all, 3900 cached, 100 processed in 0.1 s is 1000 tok/s, not 40 000;
+// the bytes per token use the 4000 once.
+func TestBothPromptCacheHit(t *testing.T) {
+	b := newTestBoth(t, &fakeSide{}, &fakeSide{}, nil)
+	prompt := strings.Repeat("abcd", 4000) // 16 000 bytes
+	b.mu.Lock()
+	w := &bothWaiter{ch: make(chan bothAssignment, 1), pin: -1, prompt: prompt}
+	b.assign(w, bothRemote)
+	b.mu.Unlock()
+	cached := 3900
+	b.finish(<-w.ch, bothMetrics{promptCount: 4000, promptCached: &cached, promptDuration: 100 * time.Millisecond})
+	if b.promptSpeed[bothRemote] != 1000 {
+		t.Errorf("prompt speed %v, want 1000", b.promptSpeed[bothRemote])
+	}
+	if b.bytesPerToken[bothRemote] != 4 {
+		t.Errorf("bytes per token %v, want 16000/4000 = 4", b.bytesPerToken[bothRemote])
+	}
+}
+
+// After the start-up calibration the speeds of both sides are recorded
+// once per load, for the worker by its name.
+func TestBothRecordsSpeedsOnce(t *testing.T) {
+	type call struct {
+		worker, model string
+		here, there   cluster.Speed
+	}
+	var calls []call
+	old := bothRecordSpeeds
+	bothRecordSpeeds = func(worker, model string, here, there cluster.Speed) error {
+		calls = append(calls, call{worker, model, here, there})
+		return nil
+	}
+	t.Cleanup(func() { bothRecordSpeeds = old })
+	b := newTestBoth(t, &fakeSide{tps: 37}, &fakeSide{tps: 92}, nil)
+	b.workerName, b.modelName = "m5", "qwen2.5:0.5b"
+	for range 2 {
+		if _, err := b.Load(t.Context(), ml.SystemInfo{}, nil, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := call{"m5", "qwen2.5:0.5b", cluster.Speed{Gen: 37}, cluster.Speed{Gen: 92}}
+	if len(calls) != 1 || calls[0] != want {
+		t.Errorf("recorded %+v, want once %+v", calls, want)
+	}
 }
 
 // release finishes one request running on side and waits until the
@@ -541,6 +765,7 @@ func TestBothCalibration(t *testing.T) {
 func TestBothSingleRequestGoesToWorker(t *testing.T) {
 	local, remote := &fakeSide{}, &fakeSide{}
 	b := newTestBoth(t, local, remote, nil)
+	b.hedge = false // the hand-out alone
 	complete(t, b)
 	if local.calls.Load() != 0 || remote.calls.Load() != 1 {
 		t.Errorf("here %d, worker %d", local.calls.Load(), remote.calls.Load())
@@ -590,6 +815,8 @@ func TestBothWorkerDiesMidLife(t *testing.T) {
 		starts.Add(1)
 		return fresh, nil
 	})
+	// the retry after a failure, not a second run, is under test here
+	b.hedge = false
 	if _, err := b.Load(t.Context(), ml.SystemInfo{}, nil, false); err != nil {
 		t.Fatal(err)
 	}
@@ -673,6 +900,7 @@ func TestBothStaleRemoteDown(t *testing.T) {
 func TestBothPreOutputFailureOnAliveWorker(t *testing.T) {
 	local, remote := &fakeSide{}, &fakeSide{failAlive: true}
 	b := newTestBoth(t, local, remote, nil)
+	b.hedge = false // the retry, not a second run, is under test
 	if err := b.Completion(t.Context(), CompletionRequest{}, func(CompletionResponse) {}); err != nil {
 		t.Fatalf("request failed: %v", err)
 	}
